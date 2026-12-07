@@ -87,19 +87,8 @@ async function main() {
 
   const existingRooms = await sql`SELECT COUNT(*)::int AS count FROM rooms`;
   if (existingRooms[0].count > 0) {
-    const missingPins = await sql`
-      SELECT id FROM tenants WHERE is_active = TRUE AND deleted_at IS NULL AND pin_hash IS NULL
-    `;
-    if (missingPins.length > 0) {
-      const demoPinHash = hashPin('123456');
-      await sql`
-        UPDATE tenants
-        SET pin_hash = ${demoPinHash}
-        WHERE is_active = TRUE AND deleted_at IS NULL AND pin_hash IS NULL
-      `;
-      console.log(`Set demo PIN "123456" for ${missingPins.length} existing tenant(s).`);
-    }
-    console.log('Database already has rooms. Run `npm run seed -- --reset` to wipe and re-seed demo data.');
+    console.log('Database already has rooms. No existing tenant PINs or records were modified.');
+    console.log('Run `npm run seed -- --reset` on a non-production database to wipe and re-seed demo data.');
     return;
   }
 
@@ -139,8 +128,9 @@ async function main() {
     { room: 'Room 5', name: 'Dalitso Sakala', phone: '+260955100010', paidPrev: 'full', paidCurr: 'none', depositPaid: false, method: 'mtn', ref: 'MTN-261006-G' },
   ];
 
-  console.log('Seeding 10 sample tenants (with encrypted PII & demo PIN 123456), charges, and sample payments...');
-  const demoPinHash = hashPin('123456');
+  const demoPin = env.DEMO_TENANT_PIN || '123456';
+  const phoneKey = env.PHONE_HASH_KEY || env.ENCRYPTION_KEY;
+  console.log(`Seeding 10 sample tenants (with encrypted PII & demo PIN ${demoPin}), charges, and sample payments...`);
   for (const t of demoTenants) {
     const room = roomMap[t.room];
     const [inserted] = await sql`
@@ -149,8 +139,8 @@ async function main() {
         ${room.id},
         ${encryptText(t.name, env.ENCRYPTION_KEY)},
         ${encryptText(t.phone, env.ENCRYPTION_KEY)},
-        ${hashPhone(t.phone, env.ENCRYPTION_KEY)},
-        ${demoPinHash},
+        ${hashPhone(t.phone, phoneKey)},
+        ${hashPin(demoPin)},
         8,
         ${prevMonth.first}::date
       )

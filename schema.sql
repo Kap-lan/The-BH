@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   pin_hash            TEXT,
   failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
   pin_locked_until    TIMESTAMPTZ,
+  session_version     INTEGER NOT NULL DEFAULT 1,
   due_day             INTEGER NOT NULL DEFAULT 8 CHECK (due_day BETWEEN 1 AND 28),
   rent_override_ngwee INTEGER CHECK (rent_override_ngwee > 0),
   move_in_date        DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -37,7 +38,17 @@ CREATE TABLE IF NOT EXISTS tenants (
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pin_hash TEXT;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS failed_pin_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMPTZ;
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS admin_auth_state (
+  id              SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until    TIMESTAMPTZ,
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO admin_auth_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS tenant_suggestions (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),

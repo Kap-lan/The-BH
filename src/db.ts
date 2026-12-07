@@ -217,6 +217,7 @@ export async function anonymizeTenant(sql: DbClient, tenantId: string): Promise<
       pin_hash = NULL,
       failed_pin_attempts = 0,
       pin_locked_until = NULL,
+      session_version = session_version + 1,
       room_id = NULL,
       is_active = FALSE,
       move_out_date = COALESCE(move_out_date, CURRENT_DATE),
@@ -1010,13 +1011,57 @@ export async function listSmsLogs(sql: DbClient, limit = 40) {
   return rows;
 }
 
+export async function getAdminAuthState(sql: DbClient) {
+  const rows = await sql`
+    SELECT failed_attempts, locked_until::text
+    FROM admin_auth_state
+    WHERE id = 1
+  `;
+  return (rows[0] as { failed_attempts: number; locked_until: string | null } | undefined) ?? {
+    failed_attempts: 0,
+    locked_until: null,
+  };
+}
+
+export async function recordFailedAdminLogin(sql: DbClient) {
+  await sql`
+    INSERT INTO admin_auth_state (id, failed_attempts, locked_until, updated_at)
+    VALUES (1, 1, NULL, NOW())
+    ON CONFLICT (id) DO UPDATE
+    SET
+      failed_attempts = CASE
+        WHEN admin_auth_state.locked_until IS NOT NULL AND admin_auth_state.locked_until <= NOW() THEN 1
+        ELSE admin_auth_state.failed_attempts + 1
+      END,
+      locked_until = CASE
+        WHEN (
+          CASE
+            WHEN admin_auth_state.locked_until IS NOT NULL AND admin_auth_state.locked_until <= NOW() THEN 1
+            ELSE admin_auth_state.failed_attempts + 1
+          END
+        ) >= 5 THEN NOW() + INTERVAL '15 minutes'
+        ELSE NULL
+      END,
+      updated_at = NOW()
+  `;
+}
+
+export async function resetAdminAuthLock(sql: DbClient) {
+  await sql`
+    UPDATE admin_auth_state
+    SET failed_attempts = 0, locked_until = NULL, updated_at = NOW()
+    WHERE id = 1
+  `;
+}
+
 export async function findActiveTenantByPhoneHash(sql: DbClient, phoneHash: string) {
   const rows = await sql`
     SELECT
       id,
       pin_hash,
       failed_pin_attempts,
-      pin_locked_until::text
+      pin_locked_until::text,
+      session_version
     FROM tenants
     WHERE phone_hash = ${phoneHash}
       AND is_active = TRUE
@@ -1028,17 +1073,42 @@ export async function findActiveTenantByPhoneHash(sql: DbClient, phoneHash: stri
     pin_hash: string | null;
     failed_pin_attempts: number;
     pin_locked_until: string | null;
+    session_version: number;
   }) ?? null;
+}
+
+export async function getActiveTenantSessionVersion(
+  sql: DbClient,
+  tenantId: string
+): Promise<number | null> {
+  const rows = await sql`
+    SELECT session_version
+    FROM tenants
+    WHERE id = ${tenantId}::uuid
+      AND is_active = TRUE
+      AND deleted_at IS NULL
+    LIMIT 1
+  `;
+  if (rows.length === 0) return null;
+  return Number(rows[0].session_version);
 }
 
 export async function recordFailedPinAttempt(sql: DbClient, tenantId: string) {
   await sql`
     UPDATE tenants
     SET
-      failed_pin_attempts = failed_pin_attempts + 1,
+      failed_pin_attempts = CASE
+        WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= NOW() THEN 1
+        ELSE failed_pin_attempts + 1
+      END,
       pin_locked_until = CASE
-        WHEN failed_pin_attempts + 1 >= 5 THEN NOW() + INTERVAL '15 minutes'
-        ELSE pin_locked_until
+        WHEN (
+          CASE
+            WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= NOW() THEN 1
+            ELSE failed_pin_attempts + 1
+          END
+        ) >= 5 THEN NOW() + INTERVAL '15 minutes'
+        ELSE NULL
       END
     WHERE id = ${tenantId}::uuid
   `;
@@ -1059,7 +1129,11 @@ export async function setTenantPinHash(
 ): Promise<boolean> {
   const rows = await sql`
     UPDATE tenants
-    SET pin_hash = ${pinHash}, failed_pin_attempts = 0, pin_locked_until = NULL
+    SET
+      pin_hash = ${pinHash},
+      failed_pin_attempts = 0,
+      pin_locked_until = NULL,
+      session_version = session_version + 1
     WHERE id = ${tenantId}::uuid AND is_active = TRUE AND deleted_at IS NULL
     RETURNING id
   `;
@@ -1268,7 +1342,7 @@ export async function getTenantReceiptById(
   paymentId: string
 ) {
   const row = await getPaymentReceiptById(sql, paymentId);
-  if (!row || row.tenant_id !== tenantId) {
+  if (!row || row.tenant_id !== tenantId || !row.tenant_is_active || row.deleted_at !== null) {
     return null;
   }
   return row;

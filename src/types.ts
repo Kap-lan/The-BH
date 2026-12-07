@@ -1,6 +1,7 @@
 export interface Env {
   DATABASE_URL: string;
   ENCRYPTION_KEY: string;
+  PHONE_HASH_KEY?: string;
   SESSION_SECRET: string;
   ADMIN_PASSWORD_HASH: string;
   HOUSE_NAME?: string;
