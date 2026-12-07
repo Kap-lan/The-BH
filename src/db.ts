@@ -85,12 +85,19 @@ export async function listTenantsWithBalances(
   includeInactive = false
 ): Promise<TenantFinancialRow[]> {
   const rows = await sql`
-    WITH charge_totals AS (
+    WITH rent_charge_totals AS (
       SELECT
         tenant_id,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'rent'), 0)::int AS rent_charged_ngwee,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'deposit'), 0)::int AS deposit_charged_ngwee
+        COALESCE(SUM(amount_ngwee), 0)::bigint AS rent_charged_ngwee
+      FROM tenant_rent_obligations
+      GROUP BY tenant_id
+    ),
+    deposit_charge_totals AS (
+      SELECT
+        tenant_id,
+        COALESCE(SUM(amount_ngwee), 0)::bigint AS deposit_charged_ngwee
       FROM charges
+      WHERE charge_type = 'deposit'
       GROUP BY tenant_id
     ),
     payment_totals AS (
@@ -109,8 +116,22 @@ export async function listTenantsWithBalances(
       ) rent_settlements
       GROUP BY tenant_id
     ),
-    deposit_totals AS (
-      SELECT tenant_id, COALESCE(SUM(balance_ngwee), 0)::bigint AS deposit_paid_ngwee
+    deposit_paid_totals AS (
+      SELECT
+        d.tenant_id,
+        COALESCE(SUM(
+          CASE
+            WHEN tx.transaction_type = 'received' THEN tx.amount_ngwee
+            WHEN tx.transaction_type = 'reversal' THEN -tx.amount_ngwee
+            ELSE 0
+          END
+        ), 0)::bigint AS deposit_paid_ngwee
+      FROM deposits d
+      LEFT JOIN deposit_transactions tx ON tx.deposit_id = d.id
+      GROUP BY d.tenant_id
+    ),
+    deposit_held_totals AS (
+      SELECT tenant_id, COALESCE(SUM(balance_ngwee), 0)::bigint AS deposit_held_ngwee
       FROM deposit_balances
       GROUP BY tenant_id
     )
@@ -128,19 +149,29 @@ export async function listTenantsWithBalances(
       t.is_active,
       t.deleted_at::text,
       (t.pin_hash IS NOT NULL) AS has_pin,
-      COALESCE(ct.rent_charged_ngwee, 0)::int AS rent_charged_ngwee,
-      COALESCE(pt.rent_paid_ngwee, 0)::int AS rent_paid_ngwee,
-      COALESCE(ct.deposit_charged_ngwee, 0)::int AS deposit_charged_ngwee,
-      COALESCE(dt.deposit_paid_ngwee, 0)::int AS deposit_paid_ngwee
+      COALESCE(rct.rent_charged_ngwee, 0)::bigint AS rent_charged_ngwee,
+      COALESCE(pt.rent_paid_ngwee, 0)::bigint AS rent_paid_ngwee,
+      COALESCE(dct.deposit_charged_ngwee, 0)::bigint AS deposit_charged_ngwee,
+      COALESCE(dpt.deposit_paid_ngwee, 0)::bigint AS deposit_paid_ngwee,
+      COALESCE(dht.deposit_held_ngwee, 0)::bigint AS deposit_held_ngwee
     FROM tenants t
     LEFT JOIN rooms r ON r.id = t.room_id
-    LEFT JOIN charge_totals ct ON ct.tenant_id = t.id
+    LEFT JOIN rent_charge_totals rct ON rct.tenant_id = t.id
+    LEFT JOIN deposit_charge_totals dct ON dct.tenant_id = t.id
     LEFT JOIN payment_totals pt ON pt.tenant_id = t.id
-    LEFT JOIN deposit_totals dt ON dt.tenant_id = t.id
+    LEFT JOIN deposit_paid_totals dpt ON dpt.tenant_id = t.id
+    LEFT JOIN deposit_held_totals dht ON dht.tenant_id = t.id
     WHERE (${includeInactive}::boolean OR (t.is_active = TRUE AND t.deleted_at IS NULL))
     ORDER BY t.is_active DESC, r.room_number ASC NULLS LAST, t.created_at ASC
   `;
-  return rows as TenantFinancialRow[];
+  return rows.map((row) => ({
+    ...(row as TenantFinancialRow),
+    rent_charged_ngwee: Number(row.rent_charged_ngwee || 0),
+    rent_paid_ngwee: Number(row.rent_paid_ngwee || 0),
+    deposit_charged_ngwee: Number(row.deposit_charged_ngwee || 0),
+    deposit_paid_ngwee: Number(row.deposit_paid_ngwee || 0),
+    deposit_held_ngwee: Number(row.deposit_held_ngwee || 0),
+  }));
 }
 
 export async function createTenant(
@@ -341,21 +372,42 @@ export async function issueInvoice(sql: DbClient, invoiceId: string) {
   return rows[0] ?? null;
 }
 
+export async function deleteDraftInvoice(sql: DbClient, invoiceId: string): Promise<boolean> {
+  const rows = await sql`SELECT delete_draft_invoice(${invoiceId}::uuid) AS deleted`;
+  return Boolean(rows[0]?.deleted);
+}
+
 export async function createCreditNoteDraft(
   sql: DbClient,
   input: { invoiceId: string; amountNgwee: number; vatAmountNgwee: number; reason: string }
 ) {
   const rows = await sql`
     INSERT INTO credit_notes (invoice_id, amount_ngwee, vat_amount_ngwee, reason)
-    VALUES (
-      ${input.invoiceId}::uuid,
+    SELECT
+      i.id,
       ${input.amountNgwee},
       ${input.vatAmountNgwee},
       ${input.reason}
-    )
+    FROM invoices i
+    WHERE i.id = ${input.invoiceId}::uuid
+      AND i.status NOT IN ('DRAFT', 'VOIDED_BY_CREDIT_NOTE')
     RETURNING id, invoice_id, status, amount_ngwee, vat_amount_ngwee, reason
   `;
-  return rows[0];
+  return rows[0] ?? null;
+}
+
+export async function deleteDraftCreditNote(
+  sql: DbClient,
+  creditNoteId: string
+): Promise<'deleted' | 'issued' | 'not_found'> {
+  const deleted = await sql`
+    DELETE FROM credit_notes
+    WHERE id = ${creditNoteId}::uuid AND status = 'DRAFT'
+    RETURNING id
+  `;
+  if (deleted.length > 0) return 'deleted';
+  const existing = await sql`SELECT status FROM credit_notes WHERE id = ${creditNoteId}::uuid`;
+  return existing.length > 0 ? 'issued' : 'not_found';
 }
 
 export async function issueCreditNote(sql: DbClient, creditNoteId: string) {
@@ -393,20 +445,65 @@ export async function listPayments(sql: DbClient, limit = 50) {
   return rows;
 }
 
-export async function getPaymentReceiptById(sql: DbClient, paymentId: string) {
+export interface PaymentReceiptRow {
+  id: string;
+  tenant_id: string;
+  category: PaymentCategory;
+  paid_at: string;
+  paid_date_local: string;
+  amount_ngwee: number;
+  method: PaymentMethod;
+  reference: string | null;
+  provider: string;
+  status: string;
+  receipt_number: string;
+  notes: string | null;
+  ytd_rent_after_zmw: string | number;
+  tax_withheld_for_zra_zmw: string | number;
+  net_landlord_cash_zmw: string | number;
+  zra_fiscalized: boolean;
+  sdc_id: string | null;
+  fiscal_invoice_number: string | null;
+  fiscal_signature: string | null;
+  vsdc_timestamp: string | null;
+  zra_qr_url: string | null;
+  full_name_enc: string | null;
+  phone_enc: string | null;
+  tenant_is_active: boolean;
+  deleted_at: string | null;
+  room_number: string | null;
+  rent_charged_ngwee: number;
+  rent_paid_ngwee: number;
+  deposit_charged_ngwee: number;
+  deposit_paid_ngwee: number;
+  deposit_held_ngwee: number;
+}
+
+export async function getPaymentReceiptById(
+  sql: DbClient,
+  paymentId: string
+): Promise<PaymentReceiptRow | null> {
   const rows = await sql`
     WITH target_payment AS (
       SELECT *
       FROM payments
       WHERE id = ${paymentId}::uuid
     ),
-    tenant_charges AS (
+    tenant_rent_charges AS (
       SELECT
         tenant_id,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'rent'), 0)::int AS rent_charged_ngwee,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'deposit'), 0)::int AS deposit_charged_ngwee
+        COALESCE(SUM(amount_ngwee), 0)::bigint AS rent_charged_ngwee
+      FROM tenant_rent_obligations
+      WHERE tenant_id = (SELECT tenant_id FROM target_payment)
+      GROUP BY tenant_id
+    ),
+    tenant_deposit_charges AS (
+      SELECT
+        tenant_id,
+        COALESCE(SUM(amount_ngwee), 0)::bigint AS deposit_charged_ngwee
       FROM charges
       WHERE tenant_id = (SELECT tenant_id FROM target_payment)
+        AND charge_type = 'deposit'
       GROUP BY tenant_id
     ),
     tenant_payments AS (
@@ -427,8 +524,23 @@ export async function getPaymentReceiptById(sql: DbClient, paymentId: string) {
       ) rent_settlements
       GROUP BY tenant_id
     ),
-    deposit_totals AS (
-      SELECT tenant_id, COALESCE(SUM(balance_ngwee), 0)::bigint AS deposit_paid_ngwee
+    deposit_paid_totals AS (
+      SELECT
+        d.tenant_id,
+        COALESCE(SUM(
+          CASE
+            WHEN tx.transaction_type = 'received' THEN tx.amount_ngwee
+            WHEN tx.transaction_type = 'reversal' THEN -tx.amount_ngwee
+            ELSE 0
+          END
+        ), 0)::bigint AS deposit_paid_ngwee
+      FROM deposits d
+      LEFT JOIN deposit_transactions tx ON tx.deposit_id = d.id
+      WHERE d.tenant_id = (SELECT tenant_id FROM target_payment)
+      GROUP BY d.tenant_id
+    ),
+    deposit_held_totals AS (
+      SELECT tenant_id, COALESCE(SUM(balance_ngwee), 0)::bigint AS deposit_held_ngwee
       FROM deposit_balances
       WHERE tenant_id = (SELECT tenant_id FROM target_payment)
       GROUP BY tenant_id
@@ -457,20 +569,34 @@ export async function getPaymentReceiptById(sql: DbClient, paymentId: string) {
       p.zra_qr_url,
       t.full_name_enc,
       t.phone_enc,
+      t.is_active AS tenant_is_active,
       t.deleted_at::text,
       r.room_number,
-      COALESCE(tc.rent_charged_ngwee, 0)::int AS rent_charged_ngwee,
-      COALESCE(tp.rent_paid_ngwee, 0)::int AS rent_paid_ngwee,
-      COALESCE(tc.deposit_charged_ngwee, 0)::int AS deposit_charged_ngwee,
-      COALESCE(dt.deposit_paid_ngwee, 0)::int AS deposit_paid_ngwee
+      COALESCE(trc.rent_charged_ngwee, 0)::bigint AS rent_charged_ngwee,
+      COALESCE(tp.rent_paid_ngwee, 0)::bigint AS rent_paid_ngwee,
+      COALESCE(tdc.deposit_charged_ngwee, 0)::bigint AS deposit_charged_ngwee,
+      COALESCE(dpt.deposit_paid_ngwee, 0)::bigint AS deposit_paid_ngwee,
+      COALESCE(dht.deposit_held_ngwee, 0)::bigint AS deposit_held_ngwee
     FROM target_payment p
     JOIN tenants t ON t.id = p.tenant_id
     LEFT JOIN rooms r ON r.id = t.room_id
-    LEFT JOIN tenant_charges tc ON tc.tenant_id = t.id
+    LEFT JOIN tenant_rent_charges trc ON trc.tenant_id = t.id
+    LEFT JOIN tenant_deposit_charges tdc ON tdc.tenant_id = t.id
     LEFT JOIN tenant_payments tp ON tp.tenant_id = t.id
-    LEFT JOIN deposit_totals dt ON dt.tenant_id = t.id
+    LEFT JOIN deposit_paid_totals dpt ON dpt.tenant_id = t.id
+    LEFT JOIN deposit_held_totals dht ON dht.tenant_id = t.id
   `;
-  return rows[0] ?? null;
+  const row = rows[0] as PaymentReceiptRow | undefined;
+  if (!row) return null;
+  return {
+    ...row,
+    amount_ngwee: Number(row.amount_ngwee),
+    rent_charged_ngwee: Number(row.rent_charged_ngwee || 0),
+    rent_paid_ngwee: Number(row.rent_paid_ngwee || 0),
+    deposit_charged_ngwee: Number(row.deposit_charged_ngwee || 0),
+    deposit_paid_ngwee: Number(row.deposit_paid_ngwee || 0),
+    deposit_held_ngwee: Number(row.deposit_held_ngwee || 0),
+  };
 }
 
 export async function logManualPayment(
@@ -565,23 +691,23 @@ export async function listChargesForTenant(sql: DbClient, tenantId: string) {
 export async function listActiveRentCharges(sql: DbClient) {
   const rows = await sql`
     SELECT
-      c.tenant_id,
-      c.due_date::text,
-      c.period_month::text,
-      c.amount_ngwee
-    FROM charges c
-    JOIN tenants t ON t.id = c.tenant_id
-    WHERE c.charge_type = 'rent'
+      o.tenant_id,
+      o.due_date::text,
+      o.period_month::text,
+      o.amount_ngwee::bigint AS amount_ngwee
+    FROM tenant_rent_obligations o
+    JOIN tenants t ON t.id = o.tenant_id
+    WHERE o.amount_ngwee > 0
       AND t.is_active = TRUE
       AND t.deleted_at IS NULL
-    ORDER BY c.due_date ASC, c.created_at ASC
+    ORDER BY o.due_date ASC, o.created_at ASC
   `;
-  return rows as Array<{
-    tenant_id: string;
-    due_date: string;
-    period_month: string;
-    amount_ngwee: number;
-  }>;
+  return rows.map((row) => ({
+    tenant_id: String(row.tenant_id),
+    due_date: String(row.due_date),
+    period_month: String(row.period_month),
+    amount_ngwee: Number(row.amount_ngwee || 0),
+  }));
 }
 
 export async function getMonthlyCollections(sql: DbClient, yearMonth: string) {
@@ -942,18 +1068,44 @@ export async function setTenantPinHash(
 
 export async function getTenantPortalData(sql: DbClient, tenantId: string) {
   const tenantRows = await sql`
-    WITH ct AS (
-      SELECT
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'rent'), 0)::int AS rent_charged_ngwee,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE charge_type = 'deposit'), 0)::int AS deposit_charged_ngwee
-      FROM charges
+    WITH rct AS (
+      SELECT COALESCE(SUM(amount_ngwee), 0)::bigint AS rent_charged_ngwee
+      FROM tenant_rent_obligations
       WHERE tenant_id = ${tenantId}::uuid
     ),
+    dct AS (
+      SELECT COALESCE(SUM(amount_ngwee), 0)::bigint AS deposit_charged_ngwee
+      FROM charges
+      WHERE tenant_id = ${tenantId}::uuid AND charge_type = 'deposit'
+    ),
     pt AS (
-      SELECT
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'rent' AND status = 'confirmed'), 0)::int AS rent_paid_ngwee,
-        COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'deposit' AND status = 'confirmed'), 0)::int AS deposit_paid_ngwee
-      FROM payments
+      SELECT COALESCE(SUM(amount_ngwee), 0)::bigint AS rent_paid_ngwee
+      FROM (
+        SELECT amount_ngwee::bigint
+        FROM payments
+        WHERE tenant_id = ${tenantId}::uuid AND category = 'rent' AND status = 'confirmed'
+        UNION ALL
+        SELECT tx.amount_ngwee
+        FROM deposit_transactions tx
+        JOIN deposits d ON d.id = tx.deposit_id
+        WHERE d.tenant_id = ${tenantId}::uuid AND tx.transaction_type = 'forfeiture_rent'
+      ) rent_settlements
+    ),
+    dpt AS (
+      SELECT COALESCE(SUM(
+        CASE
+          WHEN tx.transaction_type = 'received' THEN tx.amount_ngwee
+          WHEN tx.transaction_type = 'reversal' THEN -tx.amount_ngwee
+          ELSE 0
+        END
+      ), 0)::bigint AS deposit_paid_ngwee
+      FROM deposits d
+      LEFT JOIN deposit_transactions tx ON tx.deposit_id = d.id
+      WHERE d.tenant_id = ${tenantId}::uuid
+    ),
+    dht AS (
+      SELECT COALESCE(SUM(balance_ngwee), 0)::bigint AS deposit_held_ngwee
+      FROM deposit_balances
       WHERE tenant_id = ${tenantId}::uuid
     )
     SELECT
@@ -966,14 +1118,18 @@ export async function getTenantPortalData(sql: DbClient, tenantId: string) {
       t.rent_override_ngwee,
       r.monthly_rent_ngwee AS room_rent_ngwee,
       t.move_in_date::text,
-      ct.rent_charged_ngwee,
+      rct.rent_charged_ngwee,
       pt.rent_paid_ngwee,
-      ct.deposit_charged_ngwee,
-      pt.deposit_paid_ngwee
+      dct.deposit_charged_ngwee,
+      dpt.deposit_paid_ngwee,
+      dht.deposit_held_ngwee
     FROM tenants t
     LEFT JOIN rooms r ON r.id = t.room_id
-    CROSS JOIN ct
+    CROSS JOIN rct
+    CROSS JOIN dct
     CROSS JOIN pt
+    CROSS JOIN dpt
+    CROSS JOIN dht
     WHERE t.id = ${tenantId}::uuid
       AND t.is_active = TRUE
       AND t.deleted_at IS NULL
@@ -983,9 +1139,9 @@ export async function getTenantPortalData(sql: DbClient, tenantId: string) {
 
   const [rentCharges, payments] = await Promise.all([
     sql`
-      SELECT tenant_id, due_date::text, period_month::text, amount_ngwee
-      FROM charges
-      WHERE tenant_id = ${tenantId}::uuid AND charge_type = 'rent'
+      SELECT tenant_id, due_date::text, period_month::text, amount_ngwee::bigint AS amount_ngwee
+      FROM tenant_rent_obligations
+      WHERE tenant_id = ${tenantId}::uuid AND amount_ngwee > 0
       ORDER BY due_date ASC, created_at ASC
     `,
     sql`
@@ -1009,33 +1165,37 @@ export async function getTenantPortalData(sql: DbClient, tenantId: string) {
       FROM payments
       WHERE tenant_id = ${tenantId}::uuid
       ORDER BY paid_at DESC, created_at DESC
-      LIMIT 30
+      LIMIT 31
     `,
   ]);
 
+  const rawTenant = tenantRows[0];
+  const hasMorePayments = payments.length > 30;
   return {
-    tenant: tenantRows[0] as {
-      id: string;
-      room_id: number | null;
-      room_number: string | null;
-      full_name_enc: string | null;
-      phone_enc: string | null;
-      due_day: number;
-      rent_override_ngwee: number | null;
-      room_rent_ngwee: number | null;
-      move_in_date: string;
-      rent_charged_ngwee: number;
-      rent_paid_ngwee: number;
-      deposit_charged_ngwee: number;
-      deposit_paid_ngwee: number;
+    tenant: {
+      id: String(rawTenant.id),
+      room_id: rawTenant.room_id === null ? null : Number(rawTenant.room_id),
+      room_number: (rawTenant.room_number as string | null) ?? null,
+      full_name_enc: (rawTenant.full_name_enc as string | null) ?? null,
+      phone_enc: (rawTenant.phone_enc as string | null) ?? null,
+      due_day: Number(rawTenant.due_day),
+      rent_override_ngwee: rawTenant.rent_override_ngwee === null ? null : Number(rawTenant.rent_override_ngwee),
+      room_rent_ngwee: rawTenant.room_rent_ngwee === null ? null : Number(rawTenant.room_rent_ngwee),
+      move_in_date: String(rawTenant.move_in_date),
+      rent_charged_ngwee: Number(rawTenant.rent_charged_ngwee || 0),
+      rent_paid_ngwee: Number(rawTenant.rent_paid_ngwee || 0),
+      deposit_charged_ngwee: Number(rawTenant.deposit_charged_ngwee || 0),
+      deposit_paid_ngwee: Number(rawTenant.deposit_paid_ngwee || 0),
+      deposit_held_ngwee: Number(rawTenant.deposit_held_ngwee || 0),
     },
-    rentCharges: rentCharges as Array<{
-      tenant_id: string;
-      due_date: string;
-      period_month: string;
-      amount_ngwee: number;
-    }>,
-    payments,
+    rentCharges: rentCharges.map((ch) => ({
+      tenant_id: String(ch.tenant_id),
+      due_date: String(ch.due_date),
+      period_month: String(ch.period_month),
+      amount_ngwee: Number(ch.amount_ngwee || 0),
+    })),
+    payments: hasMorePayments ? payments.slice(0, 30) : payments,
+    hasMorePayments,
   };
 }
 

@@ -49,4 +49,5 @@ export interface TenantFinancialRow {
   rent_paid_ngwee: number;
   deposit_charged_ngwee: number;
   deposit_paid_ngwee: number;
+  deposit_held_ngwee: number;
 }

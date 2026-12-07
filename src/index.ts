@@ -15,6 +15,8 @@ import {
   anonymizeTenant,
   beginInvoiceFiscalization,
   beginPaymentFiscalization,
+  deleteDraftCreditNote,
+  deleteDraftInvoice,
   deleteRoom,
   createRoom,
   createLandlordExpense,
@@ -447,6 +449,7 @@ app.get('/api/tenants', async (c) => {
           rentBalanceNgwee,
           depositChargedNgwee: row.deposit_charged_ngwee,
           depositPaidNgwee: row.deposit_paid_ngwee,
+          depositHeldNgwee: row.deposit_held_ngwee,
           depositBalanceNgwee,
           totalBalanceNgwee: rentBalanceNgwee + depositBalanceNgwee,
         };
@@ -754,6 +757,9 @@ app.post('/api/invoices', async (c) => {
     if (!isIsoDate(body.periodStart) || !isIsoDate(body.periodEnd) || !isIsoDate(body.dueDate)) {
       return c.json({ error: 'Enter valid billing period and due dates' }, 400);
     }
+    if (body.periodEnd < body.periodStart) {
+      return c.json({ error: 'Billing period end date cannot be earlier than start date' }, 400);
+    }
     if (!Array.isArray(body.lines) || body.lines.length === 0 || body.lines.length > 50) {
       return c.json({ error: 'Add between 1 and 50 invoice lines' }, 400);
     }
@@ -785,6 +791,17 @@ app.post('/api/invoices', async (c) => {
     return c.json({ invoice }, 201);
   } catch (err) {
     return c.json({ error: formatError(err) }, 400);
+  }
+});
+
+app.delete('/api/invoices/:id', async (c) => {
+  try {
+    const deleted = await deleteDraftInvoice(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    if (!deleted) return c.json({ error: 'Invoice not found' }, 404);
+    return c.json({ ok: true });
+  } catch (err) {
+    const msg = formatError(err);
+    return c.json({ error: msg }, msg.includes('Issued invoices') ? 409 : 400);
   }
 });
 
@@ -879,7 +896,21 @@ app.post('/api/invoices/:id/credit-notes', async (c) => {
       vatAmountNgwee: Math.round(vatAmountZmw * 100),
       reason,
     });
+    if (!creditNote) {
+      return c.json({ error: 'Credit notes require an issued invoice that has not been fully credited' }, 409);
+    }
     return c.json({ creditNote }, 201);
+  } catch (err) {
+    return c.json({ error: formatError(err) }, 400);
+  }
+});
+
+app.delete('/api/credit-notes/:id', async (c) => {
+  try {
+    const result = await deleteDraftCreditNote(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    if (result === 'not_found') return c.json({ error: 'Credit note not found' }, 404);
+    if (result === 'issued') return c.json({ error: 'Issued credit notes cannot be deleted' }, 409);
+    return c.json({ ok: true });
   } catch (err) {
     return c.json({ error: formatError(err) }, 400);
   }
@@ -951,7 +982,9 @@ app.post('/api/payments/:id/reverse', async (c) => {
     }
     return c.json({ ok: true, status: 'reversed' });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const msg = formatError(err);
+    const status = msg.includes('already been refunded or forfeited') ? 409 : 400;
+    return c.json({ error: msg }, status);
   }
 });
 
@@ -1072,6 +1105,7 @@ app.get('/api/payments/:id/receipt', async (c) => {
         roomNumber: row.room_number,
         rentBalanceNgwee,
         depositBalanceNgwee,
+        depositHeldNgwee: row.deposit_held_ngwee,
         totalBalanceNgwee: rentBalanceNgwee + depositBalanceNgwee,
         fiscalization: fiscalizationPayload({
           sdc_id: row.sdc_id,
@@ -1520,8 +1554,10 @@ app.get('/api/tenant/me', async (c) => {
         dueDay: row.due_day,
         monthlyRentNgwee: row.rent_override_ngwee ?? row.room_rent_ngwee ?? 0,
         moveInDate: row.move_in_date,
+        depositHeldNgwee: row.deposit_held_ngwee,
         ...computed,
       },
+      hasMorePayments: data.hasMorePayments,
       payments: data.payments.map((p) => ({
         id: p.id,
         category: p.category,
