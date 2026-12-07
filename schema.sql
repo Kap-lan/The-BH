@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   session_version     INTEGER NOT NULL DEFAULT 1,
   due_day             INTEGER NOT NULL DEFAULT 8 CHECK (due_day BETWEEN 1 AND 28),
   rent_override_ngwee INTEGER CHECK (rent_override_ngwee > 0),
-  move_in_date        DATE NOT NULL DEFAULT CURRENT_DATE,
+  move_in_date        DATE NOT NULL DEFAULT (NOW() AT TIME ZONE 'Africa/Lusaka')::date,
   move_out_date       DATE,
   is_active           BOOLEAN NOT NULL DEFAULT TRUE,
   deleted_at          TIMESTAMPTZ,
@@ -133,7 +133,7 @@ BEGIN
       NEW.move_in_date,
       CASE
         WHEN NEW.is_active AND NEW.deleted_at IS NULL THEN NULL
-        ELSE GREATEST(COALESCE(NEW.move_out_date, CURRENT_DATE), NEW.move_in_date)
+        ELSE GREATEST(COALESCE(NEW.move_out_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::date), NEW.move_in_date)
       END,
       lease_rent_ngwee,
       CASE WHEN NEW.is_active AND NEW.deleted_at IS NULL THEN 'active' ELSE 'ended' END
@@ -156,7 +156,7 @@ BEGIN
   IF NEW.room_id IS NULL OR NOT NEW.is_active OR NEW.deleted_at IS NOT NULL THEN
     UPDATE leases
     SET status = 'ended',
-        end_date = GREATEST(COALESCE(NEW.move_out_date, CURRENT_DATE), start_date)
+        end_date = GREATEST(COALESCE(NEW.move_out_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::date), start_date)
     WHERE tenant_id = NEW.id AND status = 'active';
   END IF;
   RETURN NEW;
@@ -205,9 +205,16 @@ CREATE TABLE IF NOT EXISTS payments (
   status         TEXT NOT NULL DEFAULT 'confirmed'
                  CHECK (status IN ('pending', 'confirmed', 'failed', 'reversed')),
   receipt_number TEXT NOT NULL UNIQUE,
+  idempotency_key TEXT,
   notes          TEXT,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_idempotency_key
+  ON payments (idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_tenants_room_active
   ON tenants (room_id)
@@ -547,7 +554,10 @@ BEGIN
       p_room_id,
       'rent',
       date_trunc('month', p_move_in_date)::DATE,
-      make_date(EXTRACT(YEAR FROM p_move_in_date)::INTEGER, EXTRACT(MONTH FROM p_move_in_date)::INTEGER, p_due_day),
+      GREATEST(
+        make_date(EXTRACT(YEAR FROM p_move_in_date)::INTEGER, EXTRACT(MONTH FROM p_move_in_date)::INTEGER, p_due_day),
+        p_move_in_date
+      ),
       rent_amount,
       'Monthly Rent'
     );
@@ -800,57 +810,16 @@ BEGIN
         LIMIT 1
       ) AS applied_tax_config_id
     FROM ordered_events oe
-  )
-  UPDATE payments p
-  SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,
-      tax_withheld_for_zra_zmw = c.marginal_tax_ngwee / 100.0,
-      net_landlord_cash_zmw = (p.amount_ngwee - c.marginal_tax_ngwee) / 100.0,
-      tax_config_id = c.applied_tax_config_id
-  FROM computed c
-  WHERE c.event_source = 'payment' AND p.id = c.id;
-
-  WITH income_events AS (
-    SELECT
-      p.id,
-      'payment'::TEXT AS event_source,
-      p.amount_ngwee::BIGINT AS amount_ngwee,
-      p.paid_at AS event_at
-    FROM payments p
-    WHERE p.category = 'rent'
-      AND p.status = 'confirmed'
-      AND EXTRACT(YEAR FROM p.paid_at AT TIME ZONE 'Africa/Lusaka')::INTEGER = p_tax_year
-    UNION ALL
-    SELECT
-      d.id,
-      'deposit_forfeiture'::TEXT AS event_source,
-      d.amount_ngwee::BIGINT AS amount_ngwee,
-      d.effective_at AS event_at
-    FROM deposit_transactions d
-    WHERE d.transaction_type = 'forfeiture_rent'
-      AND EXTRACT(YEAR FROM d.effective_at AT TIME ZONE 'Africa/Lusaka')::INTEGER = p_tax_year
   ),
-  ordered_events AS (
-    SELECT
-      e.*,
-      (e.event_at AT TIME ZONE 'Africa/Lusaka')::DATE AS event_date,
-      SUM(e.amount_ngwee) OVER (
-        ORDER BY e.event_at, e.event_source, e.id
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) AS ytd_after_ngwee
-    FROM income_events e
-  ),
-  computed AS (
-    SELECT
-      oe.*,
-      rental_tax_liability_ngwee(oe.ytd_after_ngwee::BIGINT, oe.event_date)
-        - rental_tax_liability_ngwee((oe.ytd_after_ngwee - oe.amount_ngwee)::BIGINT, oe.event_date) AS marginal_tax_ngwee,
-      (
-        SELECT id FROM tax_configs
-        WHERE effective_from <= oe.event_date
-        ORDER BY effective_from DESC
-        LIMIT 1
-      ) AS applied_tax_config_id
-    FROM ordered_events oe
+  updated_payments AS (
+    UPDATE payments p
+    SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,
+        tax_withheld_for_zra_zmw = c.marginal_tax_ngwee / 100.0,
+        net_landlord_cash_zmw = (p.amount_ngwee - c.marginal_tax_ngwee) / 100.0,
+        tax_config_id = c.applied_tax_config_id
+    FROM computed c
+    WHERE c.event_source = 'payment' AND p.id = c.id
+    RETURNING p.id
   )
   UPDATE deposit_transactions d
   SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,

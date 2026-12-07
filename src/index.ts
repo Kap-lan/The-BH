@@ -542,11 +542,11 @@ app.post('/api/rooms', async (c) => {
     if (roomNumber.length > 80) return c.json({ error: 'Room number must be 80 characters or fewer' }, 400);
 
     const capacity = Number(body.capacity ?? 4);
-    if (!Number.isInteger(capacity) || capacity < 1) {
-      return c.json({ error: 'Capacity must be at least 1' }, 400);
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+      return c.json({ error: 'Capacity must be an integer between 1 and 100' }, 400);
     }
 
-    const monthlyRentNgwee = zmwToNgwee(body.monthlyRentZmw);
+    const monthlyRentNgwee = zmwToNgwee(body.monthlyRentZmw, MAX_INT32_NGWEE);
     const defaultDepositZmw = body.defaultDepositZmw === undefined
       ? 0
       : Number(body.defaultDepositZmw);
@@ -554,7 +554,7 @@ app.post('/api/rooms', async (c) => {
       return c.json({ error: 'Default deposit must be zero or a positive amount' }, 400);
     }
     const defaultDepositNgwee = defaultDepositZmw > 0
-      ? zmwToNgwee(defaultDepositZmw)
+      ? zmwToNgwee(defaultDepositZmw, MAX_INT32_NGWEE)
       : 0;
 
     const sql = getDb(c.env.DATABASE_URL);
@@ -692,7 +692,7 @@ app.post('/api/tenants', async (c) => {
       return c.json({ error: 'Rent override must be zero or a positive amount' }, 400);
     }
     const rentOverrideNgwee = rentOverrideZmw && rentOverrideZmw > 0
-      ? zmwToNgwee(rentOverrideZmw)
+      ? zmwToNgwee(rentOverrideZmw, MAX_INT32_NGWEE)
       : null;
 
     const chargeDepositZmw = body.chargeDepositZmw === undefined
@@ -702,7 +702,7 @@ app.post('/api/tenants', async (c) => {
       return c.json({ error: 'Security deposit must be zero or a positive amount' }, 400);
     }
     const chargeDepositNgwee = chargeDepositZmw > 0
-      ? zmwToNgwee(chargeDepositZmw)
+      ? zmwToNgwee(chargeDepositZmw, MAX_INT32_NGWEE)
       : 0;
 
     const fullNameEnc = await encryptText(fullName, c.env.ENCRYPTION_KEY);
@@ -734,6 +734,9 @@ app.post('/api/tenants', async (c) => {
 app.post('/api/tenants/:id/pin', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Active tenant not found' }, 404);
+    }
     const body = (await c.req.json().catch(() => ({}))) as { pin?: string };
     const pin = body.pin ? String(body.pin).trim() : generateRandomPin();
     if (!/^\d{6}$/.test(pin)) {
@@ -756,6 +759,9 @@ app.post('/api/tenants/:id/pin', async (c) => {
 app.delete('/api/tenants/:id', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Tenant not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const updated = await anonymizeTenant(sql, id);
     if (!updated) {
@@ -770,8 +776,12 @@ app.delete('/api/tenants/:id', async (c) => {
 
 app.get('/api/tenants/:id/charges', async (c) => {
   try {
+    const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Tenant not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
-    const charges = await listChargesForTenant(sql, c.req.param('id'));
+    const charges = await listChargesForTenant(sql, id);
     return c.json({ charges });
   } catch (err) {
     const res = classifyError(err, 'Unable to load tenant charges', 'GET /api/tenants/:id/charges failed');
@@ -799,8 +809,12 @@ app.post('/api/charges/generate', async (c) => {
 // --- INVOICES & CREDIT NOTES ---
 app.get('/api/invoices', async (c) => {
   try {
+    const tenantId = c.req.query('tenantId');
+    if (tenantId && !isUuid(tenantId)) {
+      return c.json({ error: 'Invalid tenant filter' }, 400);
+    }
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listInvoices(sql, c.req.query('tenantId'));
+    const { rows, hasMore } = await listInvoices(sql, tenantId || undefined, 200);
     const invoices = await Promise.all(rows.map(async (row) => {
       const { full_name_enc, ...rest } = row;
       return {
@@ -810,7 +824,7 @@ app.get('/api/invoices', async (c) => {
           : 'Removed Tenant',
       };
     }));
-    return c.json({ invoices });
+    return c.json({ invoices, hasMore });
   } catch (err) {
     const res = classifyError(err, 'Unable to load invoices', 'GET /api/invoices failed');
     return c.json({ error: res.message }, res.status);
@@ -872,7 +886,15 @@ app.put('/api/zra/profile', async (c) => {
       fiscalizationMode: body.fiscalizationMode,
     });
     if (!profile) return c.json({ error: 'Landlord profile is not initialized' }, 500);
-    return c.json({ profile });
+    return c.json({
+      profile: {
+        legalName: profile.legal_name,
+        pacraRegNo: profile.pacra_reg_no,
+        tpin: profile.tpin,
+        fiscalizationEnabled: profile.zra_fiscalization_enabled,
+        fiscalizationMode: profile.zra_smart_invoice_mode,
+      },
+    });
   } catch (err) {
     const res = classifyError(err, 'Unable to update landlord profile', 'PUT /api/zra/profile failed');
     return c.json({ error: res.message }, res.status);
@@ -980,7 +1002,7 @@ app.post('/api/invoices', async (c) => {
       dueDate?: string;
       lines?: Array<{ lineType?: string; description?: string; amountZmw?: number }>;
     };
-    if (!body.tenantId) return c.json({ error: 'Select a tenant for this invoice' }, 400);
+    if (!isUuid(body.tenantId)) return c.json({ error: 'Select a valid tenant for this invoice' }, 400);
     if (!isIsoDate(body.periodStart) || !isIsoDate(body.periodEnd) || !isIsoDate(body.dueDate)) {
       return c.json({ error: 'Enter valid billing period and due dates' }, 400);
     }
@@ -1024,7 +1046,9 @@ app.post('/api/invoices', async (c) => {
 
 app.delete('/api/invoices/:id', async (c) => {
   try {
-    const deleted = await deleteDraftInvoice(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Invoice not found' }, 404);
+    const deleted = await deleteDraftInvoice(getDb(c.env.DATABASE_URL), id);
     if (!deleted) return c.json({ error: 'Invoice not found' }, 404);
     return c.json({ ok: true });
   } catch (err) {
@@ -1035,7 +1059,9 @@ app.delete('/api/invoices/:id', async (c) => {
 
 app.post('/api/invoices/:id/issue', async (c) => {
   try {
-    const invoice = await issueInvoice(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Invoice not found' }, 404);
+    const invoice = await issueInvoice(getDb(c.env.DATABASE_URL), id);
     if (!invoice) return c.json({ error: 'Invoice not found' }, 404);
     return c.json({ invoice });
   } catch (err) {
@@ -1119,6 +1145,8 @@ app.post('/api/invoices/:id/fiscalize', async (c) => {
 
 app.post('/api/invoices/:id/credit-notes', async (c) => {
   try {
+    const invoiceId = c.req.param('id');
+    if (!isUuid(invoiceId)) return c.json({ error: 'Invoice not found' }, 404);
     const body = (await c.req.json()) as {
       amountZmw?: number;
       vatAmountZmw?: number;
@@ -1129,7 +1157,7 @@ app.post('/api/invoices/:id/credit-notes', async (c) => {
       return c.json({ error: 'Enter a credit note reason of 1-500 characters' }, 400);
     }
     const vatAmountZmw = body.vatAmountZmw === undefined ? 0 : Number(body.vatAmountZmw);
-    if (!Number.isFinite(vatAmountZmw) || vatAmountZmw < 0) {
+    if (!Number.isFinite(vatAmountZmw) || vatAmountZmw < 0 || Math.round(vatAmountZmw * 100) > MAX_BIGINT_NGWEE) {
       return c.json({ error: 'VAT credit must be zero or a positive amount' }, 400);
     }
     const creditNote = await createCreditNoteDraft(getDb(c.env.DATABASE_URL), {
@@ -1150,7 +1178,9 @@ app.post('/api/invoices/:id/credit-notes', async (c) => {
 
 app.delete('/api/credit-notes/:id', async (c) => {
   try {
-    const result = await deleteDraftCreditNote(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Credit note not found' }, 404);
+    const result = await deleteDraftCreditNote(getDb(c.env.DATABASE_URL), id);
     if (result === 'not_found') return c.json({ error: 'Credit note not found' }, 404);
     if (result === 'issued') return c.json({ error: 'Issued credit notes cannot be deleted' }, 409);
     return c.json({ ok: true });
@@ -1162,7 +1192,9 @@ app.delete('/api/credit-notes/:id', async (c) => {
 
 app.post('/api/credit-notes/:id/issue', async (c) => {
   try {
-    const creditNote = await issueCreditNote(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Credit note not found' }, 404);
+    const creditNote = await issueCreditNote(getDb(c.env.DATABASE_URL), id);
     if (!creditNote) return c.json({ error: 'Credit note not found' }, 404);
     return c.json({ creditNote });
   } catch (err) {
@@ -1175,7 +1207,7 @@ app.post('/api/credit-notes/:id/issue', async (c) => {
 app.get('/api/payments', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listPayments(sql, 50);
+    const { rows, hasMore } = await listPayments(sql, 50);
     const payments = await Promise.all(
       rows.map(async (row) => {
         const tenantName = row.full_name_enc
@@ -1188,6 +1220,7 @@ app.get('/api/payments', async (c) => {
           roomNumber: row.room_number,
           category: row.category,
           paidAt: row.paid_at,
+          paidDate: row.paid_date_local,
           amountNgwee: row.amount_ngwee,
           method: row.method,
           reference: row.reference,
@@ -1195,13 +1228,15 @@ app.get('/api/payments', async (c) => {
           status: row.status,
           receiptNumber: row.receipt_number,
           notes: row.notes,
+          zraFiscalized: Boolean(row.zra_fiscalized),
+          zraFiscalizationStatus: row.zra_fiscalization_status,
           ytdRentAfterNgwee: Math.round(Number(row.ytd_rent_after_zmw || 0) * 100),
           taxWithheldNgwee: Math.round(Number(row.tax_withheld_for_zra_zmw || 0) * 100),
           netLandlordCashNgwee: Math.round(Number(row.net_landlord_cash_zmw || 0) * 100),
         };
       })
     );
-    return c.json({ payments });
+    return c.json({ payments, hasMore });
   } catch (err) {
     console.error('GET /api/payments failed:', err);
     return c.json({ error: 'Unable to load payments' }, 500);
@@ -1210,7 +1245,9 @@ app.get('/api/payments', async (c) => {
 
 app.post('/api/payments/:id/reverse', async (c) => {
   try {
-    const result = await reversePayment(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Payment not found' }, 404);
+    const result = await reversePayment(getDb(c.env.DATABASE_URL), id);
     if (result === 'not_found') return c.json({ error: 'Payment not found' }, 404);
     if (result === 'already_reversed') return c.json({ error: 'Payment is already reversed' }, 409);
     if (result === 'fiscalized') {
@@ -1245,7 +1282,7 @@ app.post('/api/payments', async (c) => {
       notes?: string;
     };
 
-    if (!body.tenantId) return c.json({ error: 'Select a tenant' }, 400);
+    if (!isUuid(body.tenantId)) return c.json({ error: 'Select a valid tenant' }, 400);
     if (!body.category || !['rent', 'deposit'].includes(body.category)) {
       return c.json({ error: 'Select rent or security deposit' }, 400);
     }
@@ -1258,53 +1295,71 @@ app.post('/api/payments', async (c) => {
       return c.json({ error: 'Enter a valid payment date in YYYY-MM-DD format' }, 400);
     }
 
-    const amountNgwee = zmwToNgwee(body.amountZmw);
-    if (amountNgwee > 2147483647) {
-      return c.json({ error: 'Amount exceeds the supported payment limit' }, 400);
-    }
+    const amountNgwee = zmwToNgwee(body.amountZmw, MAX_INT32_NGWEE);
     const reference = body.reference?.trim() || null;
+    if (reference && reference.length > 120) {
+      return c.json({ error: 'Reference must be 120 characters or fewer' }, 400);
+    }
     if ((method === 'mtn' || method === 'airtel') && !reference) {
       return c.json({ error: 'Enter the MTN or Airtel transaction reference' }, 400);
     }
+    const notes = body.notes?.trim() || null;
+    if (notes && notes.length > 500) {
+      return c.json({ error: 'Notes must be 500 characters or fewer' }, 400);
+    }
+    const rawIdempotencyKey = c.req.header('Idempotency-Key')?.trim() || null;
+    if (rawIdempotencyKey && rawIdempotencyKey.length > 128) {
+      return c.json({ error: 'Idempotency-Key header must be 128 characters or fewer' }, 400);
+    }
 
     const sql = getDb(c.env.DATABASE_URL);
-    const payment = await logManualPayment(sql, {
+    const { payment, duplicate, conflict } = await logManualPayment(sql, {
       tenantId: body.tenantId,
       category,
       amountNgwee,
       method,
       reference,
       paidAt: body.paidAt || null,
-      notes: body.notes?.trim() || null,
+      notes,
+      idempotencyKey: rawIdempotencyKey,
     });
-
-    // Notify admin via SMS (never fails the payment if SMS fails)
-    try {
-      const tenantName = payment.full_name_enc
-        ? await decryptText(payment.full_name_enc as string, c.env.ENCRYPTION_KEY)
-        : 'Tenant';
-      await notifyAdminPaymentLogged(c.env, {
-        paymentId: payment.id as string,
-        tenantId: body.tenantId,
-        tenantName,
-        roomNumber: (payment.room_number as string | null) ?? null,
-        amountNgwee,
-        method,
-        receiptNumber: payment.receipt_number as string,
-      });
-    } catch (err) {
-      console.error('Payment was recorded, but the admin SMS notification failed:', err);
+    if (conflict || !payment) {
+      return c.json({ error: 'Idempotency key was already used for a different payment' }, 409);
     }
 
-    const { full_name_enc: _unusedFullNameEnc, ...safePayment } = payment;
+    // Notify admin via SMS only when a new payment was created (never fails the payment if SMS fails)
+    if (!duplicate) {
+      try {
+        const tenantName = payment.full_name_enc
+          ? await decryptText(payment.full_name_enc as string, c.env.ENCRYPTION_KEY)
+          : 'Tenant';
+        await notifyAdminPaymentLogged(c.env, {
+          paymentId: payment.id as string,
+          tenantId: body.tenantId,
+          tenantName,
+          roomNumber: (payment.room_number as string | null) ?? null,
+          amountNgwee,
+          method,
+          receiptNumber: payment.receipt_number as string,
+        });
+      } catch (err) {
+        console.error('Payment was recorded, but the admin SMS notification failed:', err);
+      }
+    }
+
+    const { full_name_enc: _unusedFullNameEnc, paid_date_local, ...safePayment } = payment;
     return c.json({
       payment: {
         ...safePayment,
+        paidDate: paid_date_local,
+        zraFiscalized: Boolean(payment.zra_fiscalized),
+        zraFiscalizationStatus: payment.zra_fiscalization_status,
         ytdRentAfterNgwee: Math.round(Number(payment.ytd_rent_after_zmw || 0) * 100),
         taxWithheldNgwee: Math.round(Number(payment.tax_withheld_for_zra_zmw || 0) * 100),
         netLandlordCashNgwee: Math.round(Number(payment.net_landlord_cash_zmw || 0) * 100),
       },
-    }, 201);
+      ...(duplicate ? { duplicate: true } : {}),
+    }, duplicate ? 200 : 201);
   } catch (err) {
     const res = classifyError(err, 'Unable to save payment', 'POST /api/payments failed');
     return c.json({ error: res.message }, res.status);
@@ -1314,6 +1369,9 @@ app.post('/api/payments', async (c) => {
 app.get('/api/payments/:id/receipt', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Receipt not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const row = await getPaymentReceiptById(sql, id);
     if (!row) {
@@ -1448,8 +1506,8 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
 app.get('/api/expenses', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const expenses = await listLandlordExpenses(sql);
-    return c.json({ expenses });
+    const { rows: expenses, hasMore } = await listLandlordExpenses(sql, 100);
+    return c.json({ expenses, hasMore });
   } catch (err) {
     console.error('GET /api/expenses failed:', err);
     return c.json({ error: 'Unable to load expenses' }, 500);
@@ -1489,6 +1547,8 @@ app.post('/api/expenses', async (c) => {
 
 app.post('/api/deposits/:tenantId/adjustments', async (c) => {
   try {
+    const tenantId = c.req.param('tenantId');
+    if (!isUuid(tenantId)) return c.json({ error: 'Tenant not found' }, 404);
     const body = (await c.req.json()) as {
       transactionType?: string;
       amountZmw?: number;
@@ -1532,6 +1592,7 @@ app.get('/api/deposits', async (c) => {
           : 'Removed Tenant',
       };
     }));
+    deposits.sort((a, b) => a.tenantName.localeCompare(b.tenantName));
     return c.json({ deposits });
   } catch (err) {
     console.error('GET /api/deposits failed:', err);
@@ -1757,7 +1818,7 @@ app.put('/api/sms/templates/:key', async (c) => {
 app.get('/api/sms/logs', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listSmsLogs(sql, 40);
+    const { rows, hasMore } = await listSmsLogs(sql, 40);
     const logs = await Promise.all(
       rows.map(async (row) => {
         const message = await decryptText(row.message_enc as string, c.env.ENCRYPTION_KEY);
@@ -1780,7 +1841,7 @@ app.get('/api/sms/logs', async (c) => {
       })
     );
 
-    return c.json({ logs });
+    return c.json({ logs, hasMore });
   } catch (err) {
     console.error('GET /api/sms/logs failed:', err);
     return c.json({ error: 'Unable to load SMS logs' }, 500);
@@ -1910,6 +1971,9 @@ app.get('/api/tenant/me/receipts/:id', async (c) => {
   try {
     const tenantId = c.get('tenantId');
     const paymentId = c.req.param('id');
+    if (!isUuid(paymentId)) {
+      return c.json({ error: 'Receipt not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const row = await getTenantReceiptById(sql, tenantId, paymentId);
     if (!row) {

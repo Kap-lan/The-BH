@@ -220,7 +220,7 @@ export async function anonymizeTenant(sql: DbClient, tenantId: string): Promise<
       session_version = session_version + 1,
       room_id = NULL,
       is_active = FALSE,
-      move_out_date = COALESCE(move_out_date, CURRENT_DATE),
+      move_out_date = COALESCE(move_out_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::date),
       deleted_at = NOW()
     WHERE id = ${tenantId}::uuid AND deleted_at IS NULL
     RETURNING id
@@ -258,7 +258,7 @@ export async function generateMonthlyRentCharges(sql: DbClient, yearMonth: strin
   return rows;
 }
 
-export async function listInvoices(sql: DbClient, tenantId?: string) {
+export async function listInvoices(sql: DbClient, tenantId?: string, limit = 200) {
   await sql`
     UPDATE invoices
     SET status = 'OVERDUE'
@@ -333,9 +333,10 @@ export async function listInvoices(sql: DbClient, tenantId?: string) {
     WHERE (${tenantId ?? null}::uuid IS NULL OR i.tenant_id = ${tenantId ?? null}::uuid)
     GROUP BY i.id, t.full_name_enc
     ORDER BY i.created_at DESC
-    LIMIT 200
+    LIMIT ${limit + 1}
   `;
-  return rows;
+  const hasMore = rows.length > limit;
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 export async function createInvoiceDraftWithLines(
@@ -426,6 +427,7 @@ export async function listPayments(sql: DbClient, limit = 50) {
       r.room_number,
       p.category,
       p.paid_at::text,
+      (p.paid_at AT TIME ZONE 'Africa/Lusaka')::date::text AS paid_date_local,
       p.amount_ngwee,
       p.method,
       p.reference,
@@ -436,14 +438,16 @@ export async function listPayments(sql: DbClient, limit = 50) {
       p.ytd_rent_after_zmw,
       p.tax_withheld_for_zra_zmw,
       p.net_landlord_cash_zmw,
-      p.zra_fiscalized
+      p.zra_fiscalized,
+      p.zra_fiscalization_status
     FROM payments p
     JOIN tenants t ON t.id = p.tenant_id
     LEFT JOIN rooms r ON r.id = t.room_id
     ORDER BY p.paid_at DESC, p.created_at DESC
-    LIMIT ${limit}
+    LIMIT ${limit + 1}
   `;
-  return rows;
+  const hasMore = rows.length > limit;
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 export interface PaymentReceiptRow {
@@ -610,12 +614,15 @@ export async function logManualPayment(
     reference: string | null;
     paidAt: string | null;
     notes: string | null;
+    idempotencyKey?: string | null;
   }
 ) {
   const paidAtSql = input.paidAt ? `${input.paidAt}T12:00:00Z` : new Date().toISOString();
+  const idempotencyKey = input.idempotencyKey?.trim() || null;
+
   const rows = await sql`
     INSERT INTO payments (
-      tenant_id, category, paid_at, amount_ngwee, method, reference, provider, status, receipt_number, notes
+      tenant_id, category, paid_at, amount_ngwee, method, reference, provider, status, receipt_number, idempotency_key, notes
     )
     SELECT
       t.id,
@@ -626,27 +633,60 @@ export async function logManualPayment(
       ${input.reference},
       'manual',
       'confirmed',
-      'BH-' || to_char(${paidAtSql}::timestamptz, 'YYYYMM') || '-' || lpad(nextval('receipt_seq')::text, 4, '0'),
+      'BH-' || to_char(${paidAtSql}::timestamptz AT TIME ZONE 'Africa/Lusaka', 'YYYYMM') || '-' || lpad(nextval('receipt_seq')::text, 4, '0'),
+      ${idempotencyKey},
       ${input.notes}
     FROM tenants t
     WHERE t.id = ${input.tenantId}::uuid AND t.deleted_at IS NULL
+    ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
     RETURNING id
   `;
+
+  let paymentId: string;
+  let duplicate = false;
   if (rows.length === 0) {
-    throw new Error('Tenant not found or has been removed');
+    if (idempotencyKey) {
+      const existing = await sql`
+        SELECT id, tenant_id, category, amount_ngwee, method
+        FROM payments
+        WHERE idempotency_key = ${idempotencyKey}
+        LIMIT 1
+      `;
+      if (existing.length > 0) {
+        if (
+          existing[0].tenant_id !== input.tenantId ||
+          existing[0].category !== input.category ||
+          Number(existing[0].amount_ngwee) !== input.amountNgwee ||
+          existing[0].method !== input.method
+        ) {
+          return { payment: null, duplicate: true, conflict: true as const };
+        }
+        paymentId = existing[0].id as string;
+        duplicate = true;
+      } else {
+        throw new Error('Tenant not found or has been removed');
+      }
+    } else {
+      throw new Error('Tenant not found or has been removed');
+    }
+  } else {
+    paymentId = rows[0].id as string;
   }
 
   const paymentRows = await sql`
     SELECT
-      p.id, p.tenant_id, p.category, p.paid_at::text, p.amount_ngwee, p.method, p.reference, p.status,
+      p.id, p.tenant_id, p.category, p.paid_at::text,
+      (p.paid_at AT TIME ZONE 'Africa/Lusaka')::date::text AS paid_date_local,
+      p.amount_ngwee, p.method, p.reference, p.status,
       p.receipt_number, p.notes, p.ytd_rent_after_zmw, p.tax_withheld_for_zra_zmw, p.net_landlord_cash_zmw,
+      p.zra_fiscalized, p.zra_fiscalization_status,
       t.full_name_enc, r.room_number
     FROM payments p
     JOIN tenants t ON t.id = p.tenant_id
     LEFT JOIN rooms r ON r.id = t.room_id
-    WHERE p.id = ${rows[0].id}::uuid
+    WHERE p.id = ${paymentId}::uuid
   `;
-  return paymentRows[0];
+  return { payment: paymentRows[0], duplicate, conflict: false as const };
 }
 
 export async function reversePayment(sql: DbClient, paymentId: string) {
@@ -715,12 +755,12 @@ export async function getMonthlyCollections(sql: DbClient, yearMonth: string) {
   const monthStart = `${yearMonth}-01`;
   const rows = await sql`
     SELECT
-      COALESCE(SUM(amount_ngwee), 0)::int AS total_ngwee,
-      COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'rent'), 0)::int AS rent_ngwee,
-      COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'deposit'), 0)::int AS deposit_ngwee,
-      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'mtn'), 0)::int AS mtn_ngwee,
-      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'airtel'), 0)::int AS airtel_ngwee,
-      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'cash'), 0)::int AS cash_ngwee,
+      COALESCE(SUM(amount_ngwee), 0)::bigint AS total_ngwee,
+      COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'rent'), 0)::bigint AS rent_ngwee,
+      COALESCE(SUM(amount_ngwee) FILTER (WHERE category = 'deposit'), 0)::bigint AS deposit_ngwee,
+      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'mtn'), 0)::bigint AS mtn_ngwee,
+      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'airtel'), 0)::bigint AS airtel_ngwee,
+      COALESCE(SUM(amount_ngwee) FILTER (WHERE method = 'cash'), 0)::bigint AS cash_ngwee,
       COALESCE(ROUND(SUM(tax_withheld_for_zra_zmw) FILTER (WHERE category = 'rent') * 100), 0)::bigint
         AS tax_reserve_ngwee,
       COALESCE(ROUND(SUM(net_landlord_cash_zmw) FILTER (WHERE category = 'rent') * 100), 0)::bigint
@@ -752,19 +792,20 @@ export async function getMonthlyCollections(sql: DbClient, yearMonth: string) {
       AND (paid_at AT TIME ZONE 'Africa/Lusaka')::date >= ${monthStart}::date
       AND (paid_at AT TIME ZONE 'Africa/Lusaka')::date < (${monthStart}::date + INTERVAL '1 month')::date
   `;
-  return rows[0] as {
-    total_ngwee: number;
-    rent_ngwee: number;
-    deposit_ngwee: number;
-    mtn_ngwee: number;
-    airtel_ngwee: number;
-    cash_ngwee: number;
-    tax_reserve_ngwee: number;
-    net_landlord_cash_ngwee: number;
-    forfeited_rent_ngwee: number;
-    forfeiture_tax_reserve_ngwee: number;
-    forfeiture_net_cash_ngwee: number;
-    payment_count: number;
+  const row = rows[0];
+  return {
+    total_ngwee: Number(row.total_ngwee || 0),
+    rent_ngwee: Number(row.rent_ngwee || 0),
+    deposit_ngwee: Number(row.deposit_ngwee || 0),
+    mtn_ngwee: Number(row.mtn_ngwee || 0),
+    airtel_ngwee: Number(row.airtel_ngwee || 0),
+    cash_ngwee: Number(row.cash_ngwee || 0),
+    tax_reserve_ngwee: Number(row.tax_reserve_ngwee || 0),
+    net_landlord_cash_ngwee: Number(row.net_landlord_cash_ngwee || 0),
+    forfeited_rent_ngwee: Number(row.forfeited_rent_ngwee || 0),
+    forfeiture_tax_reserve_ngwee: Number(row.forfeiture_tax_reserve_ngwee || 0),
+    forfeiture_net_cash_ngwee: Number(row.forfeiture_net_cash_ngwee || 0),
+    payment_count: Number(row.payment_count || 0),
   };
 }
 
@@ -784,9 +825,10 @@ export async function listLandlordExpenses(sql: DbClient, limit = 100) {
     SELECT id, expense_date::text, category, amount_ngwee, notes, created_at::text
     FROM landlord_expenses
     ORDER BY expense_date DESC, created_at DESC
-    LIMIT ${limit}
+    LIMIT ${limit + 1}
   `;
-  return rows;
+  const hasMore = rows.length > limit;
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 export async function createLandlordExpense(
@@ -907,8 +949,7 @@ export async function ensureDefaultSmsTemplates(sql: DbClient) {
 }
 
 export async function listSmsTemplates(sql: DbClient): Promise<SmsTemplateRow[]> {
-  await ensureDefaultSmsTemplates(sql);
-  const rows = await sql`
+  const query = () => sql`
     SELECT key, label, body_template, days_offset, is_enabled, updated_at::text
     FROM sms_templates
     ORDER BY
@@ -920,6 +961,12 @@ export async function listSmsTemplates(sql: DbClient): Promise<SmsTemplateRow[]>
         ELSE 5
       END
   `;
+  let rows = await query();
+  const existingKeys = new Set(rows.map((r) => String(r.key)));
+  if (DEFAULT_SMS_TEMPLATES.some((t) => !existingKeys.has(t.key))) {
+    await ensureDefaultSmsTemplates(sql);
+    rows = await query();
+  }
   return rows as SmsTemplateRow[];
 }
 
@@ -1018,9 +1065,10 @@ export async function listSmsLogs(sql: DbClient, limit = 40) {
     FROM sms_logs l
     LEFT JOIN tenants t ON t.id = l.tenant_id
     ORDER BY l.sent_at DESC
-    LIMIT ${limit}
+    LIMIT ${limit + 1}
   `;
-  return rows;
+  const hasMore = rows.length > limit;
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 export async function getAdminAuthState(sql: DbClient) {
