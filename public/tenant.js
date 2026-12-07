@@ -73,16 +73,34 @@ async function showDashboard() {
   await loadTenantData();
 }
 
+function formatOrdinal(day) {
+  const n = Number(day);
+  if (!Number.isFinite(n)) return String(day);
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  if (n % 10 === 1) return `${n}st`;
+  if (n % 10 === 2) return `${n}nd`;
+  if (n % 10 === 3) return `${n}rd`;
+  return `${n}th`;
+}
+
 function renderStatusPill(t) {
   if (t.status === 'overdue') {
     const label = t.daysOverdue === 0 ? 'Due today' : `Overdue · ${t.daysOverdue}d`;
     return `<span class="status-pill status-overdue">${label}</span>`;
   }
   if (t.status === 'partial') {
-    const label = t.daysOverdue > 0 ? `Partial · ${t.daysOverdue}d overdue` : 'Partial';
+    const label = t.daysOverdue > 0
+      ? `Partial · ${t.daysOverdue}d overdue`
+      : t.dueToday
+        ? 'Partial · Due today'
+        : 'Partial';
     return `<span class="status-pill status-partial">${label}</span>`;
   }
   if (t.status === 'upcoming') {
+    if (t.dueToday) {
+      return '<span class="status-pill status-partial">Due today</span>';
+    }
     const label = t.oldestUnpaidDueDate ? `Due ${t.oldestUnpaidDueDate}` : 'Upcoming';
     return `<span class="status-pill status-upcoming">${escapeHtml(label)}</span>`;
   }
@@ -94,7 +112,7 @@ async function loadTenantData() {
   const t = data.tenant;
 
   $('tName').textContent = t.fullName;
-  $('tMeta').textContent = `${t.roomNumber || 'Room unassigned'} · Due ${t.dueDay}th of each month`;
+  $('tMeta').textContent = `${t.roomNumber || 'Room unassigned'} · Due ${formatOrdinal(t.dueDay)} of each month`;
   $('tStatusPill').innerHTML = renderStatusPill(t);
 
   const rentOwed = Math.max(0, t.rentBalanceNgwee);
@@ -139,7 +157,11 @@ async function loadTenantData() {
       </div>
     `;
     })
-    .join('');
+    .join('') + (
+      data.hasMorePayments
+        ? '<p class="has-more-note">Showing your latest 30 payments. Contact management for older history.</p>'
+        : ''
+    );
 }
 
 function buildReceiptText(r) {
@@ -218,6 +240,7 @@ async function openTenantReceipt(paymentId) {
       ${renderFiscalReceiptBlock(r.fiscalization)}
     `;
     $('receiptModal').classList.remove('hidden');
+    $('receiptCloseBtn').focus();
   } catch (err) {
     showNotice(err.message, 'error');
   }
@@ -282,18 +305,35 @@ $('tenantSuggestionForm').addEventListener('submit', async (e) => {
   }
 });
 
+let lastFocusedBeforeReceipt = null;
+
+function closeTenantReceiptModal() {
+  $('receiptModal').classList.add('hidden');
+  if (lastFocusedBeforeReceipt && typeof lastFocusedBeforeReceipt.focus === 'function') {
+    lastFocusedBeforeReceipt.focus();
+  }
+  lastFocusedBeforeReceipt = null;
+}
+
 $('tPaymentsList').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-tenant-receipt]');
-  if (btn) openTenantReceipt(btn.dataset.tenantReceipt);
+  if (btn) {
+    lastFocusedBeforeReceipt = btn;
+    openTenantReceipt(btn.dataset.tenantReceipt);
+  }
 });
 
-$('receiptCloseBtn').addEventListener('click', () => {
-  $('receiptModal').classList.add('hidden');
-});
+$('receiptCloseBtn').addEventListener('click', closeTenantReceiptModal);
 
 $('receiptModal').addEventListener('click', (e) => {
   if (e.target === $('receiptModal')) {
-    $('receiptModal').classList.add('hidden');
+    closeTenantReceiptModal();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('receiptModal').classList.contains('hidden')) {
+    closeTenantReceiptModal();
   }
 });
 
