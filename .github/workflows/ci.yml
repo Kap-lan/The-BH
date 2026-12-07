@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: boarding_house_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Check JS syntax
+        run: npm run check:js
+
+      - name: Run unit, API, and PostgreSQL integration tests
+        run: npm test
+
+      - name: Verify Wrangler bundle (dry run)
+        run: npx wrangler deploy --dry-run
+
+      - name: Verify schema.sql idempotency against Postgres 16
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d boarding_house_test -v ON_ERROR_STOP=1 -f schema.sql
+          psql -h 127.0.0.1 -U postgres -d boarding_house_test -v ON_ERROR_STOP=1 -f schema.sql
