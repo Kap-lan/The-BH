@@ -941,40 +941,30 @@ export async function updateSmsTemplate(
   return (rows[0] as SmsTemplateRow) ?? null;
 }
 
-export async function hasSmsAlreadySent(
-  sql: DbClient,
-  tenantId: string,
-  templateKey: string,
-  periodKey: string
-): Promise<boolean> {
-  const rows = await sql`
-    SELECT 1
-    FROM sms_logs
-    WHERE tenant_id = ${tenantId}::uuid
-      AND template_key = ${templateKey}
-      AND period_key = ${periodKey}
-      AND status IN ('sent', 'mocked')
-    LIMIT 1
-  `;
-  return rows.length > 0;
-}
-
-export async function insertSmsLog(
+export async function claimSmsLog(
   sql: DbClient,
   input: {
-    tenantId: string | null;
+    tenantId: string;
     templateKey: string;
     recipientRole: 'tenant' | 'admin';
-    periodKey: string | null;
+    periodKey: string;
     messageEnc: string;
-    status: 'sent' | 'mocked' | 'failed';
-    providerMessageId: string | null;
-    errorText: string | null;
   }
-) {
+): Promise<string | null> {
+  // Recover stale pending claims older than 10 minutes (e.g. crashed Worker)
   await sql`
+    UPDATE sms_logs
+    SET status = 'failed',
+        error_text = COALESCE(error_text, 'Previous SMS attempt timed out')
+    WHERE tenant_id = ${input.tenantId}::uuid
+      AND template_key = ${input.templateKey}
+      AND period_key = ${input.periodKey}
+      AND status = 'pending'
+      AND sent_at < NOW() - INTERVAL '10 minutes'
+  `;
+  const rows = await sql`
     INSERT INTO sms_logs (
-      tenant_id, template_key, recipient_role, period_key, message_enc, status, provider_message_id, error_text
+      tenant_id, template_key, recipient_role, period_key, message_enc, status
     )
     VALUES (
       ${input.tenantId}::uuid,
@@ -982,10 +972,32 @@ export async function insertSmsLog(
       ${input.recipientRole},
       ${input.periodKey},
       ${input.messageEnc},
-      ${input.status},
-      ${input.providerMessageId},
-      ${input.errorText}
+      'pending'
     )
+    ON CONFLICT (tenant_id, template_key, period_key)
+      WHERE tenant_id IS NOT NULL AND period_key IS NOT NULL AND status IN ('pending', 'sent', 'mocked')
+      DO NOTHING
+    RETURNING id
+  `;
+  return (rows[0]?.id as string | undefined) ?? null;
+}
+
+export async function finishSmsLog(
+  sql: DbClient,
+  logId: string,
+  input: {
+    status: 'sent' | 'mocked' | 'failed';
+    providerMessageId: string | null;
+    errorText: string | null;
+  }
+) {
+  await sql`
+    UPDATE sms_logs
+    SET status = ${input.status},
+        provider_message_id = ${input.providerMessageId},
+        error_text = ${input.errorText},
+        sent_at = NOW()
+    WHERE id = ${logId}::uuid
   `;
 }
 
@@ -1647,11 +1659,40 @@ export async function claimZraFilingReminder(
   messageEnc: string
 ): Promise<boolean> {
   const rows = await sql`
-    INSERT INTO zra_filing_reminders (return_month, reminder_day, message_enc)
-    VALUES (${`${returnMonth}-01`}::date, ${reminderDay}, ${messageEnc})
-    ON CONFLICT (return_month, reminder_day) DO NOTHING
+    INSERT INTO zra_filing_reminders (return_month, reminder_day, status, message_enc, created_at)
+    VALUES (${`${returnMonth}-01`}::date, ${reminderDay}, 'pending', ${messageEnc}, NOW())
+    ON CONFLICT (return_month, reminder_day) DO UPDATE
+    SET status = 'pending',
+        message_enc = EXCLUDED.message_enc,
+        provider_message_id = NULL,
+        error_text = NULL,
+        created_at = NOW(),
+        sent_at = NULL
+    WHERE zra_filing_reminders.status = 'failed'
+       OR (
+         zra_filing_reminders.status = 'pending'
+         AND zra_filing_reminders.created_at < NOW() - INTERVAL '10 minutes'
+       )
     RETURNING id
   `;
   return rows.length > 0;
+}
+
+export async function listZraFilingReminders(sql: DbClient, limit = 24) {
+  return sql`
+    SELECT
+      id,
+      to_char(return_month, 'YYYY-MM') AS return_month,
+      reminder_day,
+      status,
+      message_enc,
+      provider_message_id,
+      error_text,
+      created_at::text,
+      sent_at::text
+    FROM zra_filing_reminders
+    ORDER BY return_month DESC, reminder_day DESC
+    LIMIT ${limit}
+  `;
 }
 

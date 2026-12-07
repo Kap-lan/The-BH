@@ -52,6 +52,7 @@ import {
   listSmsTemplates,
   listTenantSuggestions,
   listTenantsWithBalances,
+  listZraFilingReminders,
   logManualPayment,
   reversePayment,
   reviewTenantSuggestion,
@@ -878,6 +879,37 @@ app.put('/api/zra/profile', async (c) => {
   }
 });
 
+app.get('/api/zra/reminders', async (c) => {
+  try {
+    const rows = await listZraFilingReminders(getDb(c.env.DATABASE_URL));
+    const reminders = await Promise.all(rows.map(async (row) => ({
+      id: row.id,
+      returnMonth: row.return_month,
+      reminderDay: Number(row.reminder_day),
+      status: row.status,
+      message: await decryptText(String(row.message_enc), c.env.ENCRYPTION_KEY),
+      providerMessageId: row.provider_message_id,
+      errorText: row.error_text,
+      createdAt: row.created_at,
+      sentAt: row.sent_at,
+    })));
+    return c.json({ reminders });
+  } catch (err) {
+    console.error('GET /api/zra/reminders failed:', err);
+    return c.json({ error: 'Unable to load ZRA filing reminders' }, 500);
+  }
+});
+
+app.post('/api/zra/reminders/run', async (c) => {
+  try {
+    const result = await runZraFilingReminder(c.env);
+    return c.json({ result });
+  } catch (err) {
+    console.error('POST /api/zra/reminders/run failed:', err);
+    return c.json({ error: 'Unable to run ZRA filing reminder' }, 500);
+  }
+});
+
 app.get('/api/zra/returns', async (c) => {
   try {
     c.header('Cache-Control', 'no-store');
@@ -1015,6 +1047,10 @@ app.post('/api/invoices/:id/issue', async (c) => {
 app.post('/api/invoices/:id/fiscalize', async (c) => {
   const sql = getDb(c.env.DATABASE_URL);
   const invoiceId = c.req.param('id');
+  if (!isUuid(invoiceId)) {
+    return c.json({ error: 'Invoice not found' }, 404);
+  }
+  let claimed = false;
   try {
     const profileRow = await getLandlordProfile(sql);
     if (!profileRow) return c.json({ error: 'Landlord profile is not initialized' }, 500);
@@ -1052,7 +1088,8 @@ app.post('/api/invoices/:id/fiscalize', async (c) => {
     if (profile.mode === 'mock') {
       return c.json({ result: await service.fiscalize(profile, document) });
     }
-    if (!(await beginInvoiceFiscalization(sql, invoiceId))) {
+    claimed = await beginInvoiceFiscalization(sql, invoiceId);
+    if (!claimed) {
       return c.json({ error: 'Invoice fiscalization is already in progress or unavailable' }, 409);
     }
 
@@ -1063,13 +1100,20 @@ app.post('/api/invoices/:id/fiscalize', async (c) => {
     }
     return c.json({ result });
   } catch (err) {
-    try {
-      await failInvoiceFiscalization(sql, invoiceId);
-    } catch (saveErr) {
-      console.error('Could not mark invoice fiscalization as failed:', saveErr);
+    if (claimed) {
+      try {
+        await failInvoiceFiscalization(sql, invoiceId);
+      } catch (saveErr) {
+        console.error('Could not mark invoice fiscalization as failed:', saveErr);
+      }
+      console.error('POST /api/invoices/:id/fiscalize failed:', err);
+      return c.json({ error: safeZraErrorMessage(err) }, 502);
     }
-    console.error('POST /api/invoices/:id/fiscalize failed:', err);
-    return c.json({ error: safeZraErrorMessage(err) }, 502);
+    if (err instanceof Error && err.message.startsWith('Complete the landlord')) {
+      return c.json({ error: err.message }, 400);
+    }
+    const res = classifyError(err, 'Unable to fiscalize invoice', 'POST /api/invoices/:id/fiscalize failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -1329,6 +1373,10 @@ app.get('/api/payments/:id/receipt', async (c) => {
 app.post('/api/payments/:id/fiscalize', async (c) => {
   const sql = getDb(c.env.DATABASE_URL);
   const paymentId = c.req.param('id');
+  if (!isUuid(paymentId)) {
+    return c.json({ error: 'Receipt not found' }, 404);
+  }
+  let claimed = false;
   try {
     const profileRow = await getLandlordProfile(sql);
     if (!profileRow) return c.json({ error: 'Landlord profile is not initialized' }, 500);
@@ -1367,7 +1415,8 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
     if (profile.mode === 'mock') {
       return c.json({ result: await service.fiscalize(profile, document) });
     }
-    if (!(await beginPaymentFiscalization(sql, paymentId))) {
+    claimed = await beginPaymentFiscalization(sql, paymentId);
+    if (!claimed) {
       return c.json({ error: 'Receipt fiscalization is already in progress or unavailable' }, 409);
     }
 
@@ -1378,13 +1427,20 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
     }
     return c.json({ result });
   } catch (err) {
-    try {
-      await failPaymentFiscalization(sql, paymentId);
-    } catch (saveErr) {
-      console.error('Could not mark receipt fiscalization as failed:', saveErr);
+    if (claimed) {
+      try {
+        await failPaymentFiscalization(sql, paymentId);
+      } catch (saveErr) {
+        console.error('Could not mark receipt fiscalization as failed:', saveErr);
+      }
+      console.error('POST /api/payments/:id/fiscalize failed:', err);
+      return c.json({ error: safeZraErrorMessage(err) }, 502);
     }
-    console.error('POST /api/payments/:id/fiscalize failed:', err);
-    return c.json({ error: safeZraErrorMessage(err) }, 502);
+    if (err instanceof Error && err.message.startsWith('Complete the landlord')) {
+      return c.json({ error: err.message }, 400);
+    }
+    const res = classifyError(err, 'Unable to fiscalize receipt', 'POST /api/payments/:id/fiscalize failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -1665,13 +1721,24 @@ app.put('/api/sms/templates/:key', async (c) => {
       daysOffset?: number;
       isEnabled?: boolean;
     };
-    const bodyTemplate = (body.bodyTemplate ?? '').trim();
+    const bodyTemplate = typeof body.bodyTemplate === 'string' ? body.bodyTemplate.trim() : '';
     if (!bodyTemplate) {
       return c.json({ error: 'Message text cannot be empty' }, 400);
     }
+    if (bodyTemplate.length > 1000) {
+      return c.json({ error: 'Message text cannot exceed 1000 characters' }, 400);
+    }
     const daysOffset = Number(body.daysOffset ?? 0);
-    if (!Number.isInteger(daysOffset) || daysOffset < 0 || daysOffset > 30) {
-      return c.json({ error: 'Days offset must be between 0 and 30' }, 400);
+    if (key === 'before_due' || key === 'overdue') {
+      if (!Number.isInteger(daysOffset) || daysOffset < 1 || daysOffset > 30) {
+        return c.json({ error: 'Days offset must be between 1 and 30 for this template' }, 400);
+      }
+    } else if (key === 'on_due' || key === 'payment_logged') {
+      if (daysOffset !== 0) {
+        return c.json({ error: 'Days offset must be 0 for this template' }, 400);
+      }
+    } else {
+      return c.json({ error: 'Template not found' }, 404);
     }
     const sql = getDb(c.env.DATABASE_URL);
     const updated = await updateSmsTemplate(sql, key, {

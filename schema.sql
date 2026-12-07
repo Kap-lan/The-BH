@@ -240,15 +240,22 @@ CREATE TABLE IF NOT EXISTS sms_logs (
   recipient_role      TEXT NOT NULL CHECK (recipient_role IN ('tenant', 'admin')),
   period_key          TEXT,
   message_enc         TEXT NOT NULL,
-  status              TEXT NOT NULL CHECK (status IN ('sent', 'mocked', 'failed')),
+  status              TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'mocked', 'failed')),
   provider_message_id TEXT,
   error_text          TEXT,
   sent_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_logs_dedupe
+-- Safe migration to allow atomic 'pending' SMS claims on existing databases
+ALTER TABLE sms_logs DROP CONSTRAINT IF EXISTS sms_logs_status_check;
+ALTER TABLE sms_logs
+  ADD CONSTRAINT sms_logs_status_check
+  CHECK (status IN ('pending', 'sent', 'mocked', 'failed'));
+
+DROP INDEX IF EXISTS idx_sms_logs_dedupe;
+CREATE UNIQUE INDEX idx_sms_logs_dedupe
   ON sms_logs (tenant_id, template_key, period_key)
-  WHERE tenant_id IS NOT NULL AND period_key IS NOT NULL AND status IN ('sent', 'mocked');
+  WHERE tenant_id IS NOT NULL AND period_key IS NOT NULL AND status IN ('pending', 'sent', 'mocked');
 
 CREATE INDEX IF NOT EXISTS idx_sms_logs_sent_at
   ON sms_logs (sent_at DESC);
@@ -684,8 +691,22 @@ BEGIN
     RAISE EXCEPTION 'Fiscalized or processing receipts require resolution before reversal';
   END IF;
 
+  IF OLD.zra_fiscalized = TRUE AND (
+       NEW.zra_fiscalized IS DISTINCT FROM OLD.zra_fiscalized
+       OR NEW.zra_fiscalization_status IS DISTINCT FROM OLD.zra_fiscalization_status
+       OR NEW.zra_fiscalization_started_at IS DISTINCT FROM OLD.zra_fiscalization_started_at
+       OR NEW.sdc_id IS DISTINCT FROM OLD.sdc_id
+       OR NEW.fiscal_invoice_number IS DISTINCT FROM OLD.fiscal_invoice_number
+       OR NEW.fiscal_signature IS DISTINCT FROM OLD.fiscal_signature
+       OR NEW.vsdc_timestamp IS DISTINCT FROM OLD.vsdc_timestamp
+       OR NEW.zra_qr_url IS DISTINCT FROM OLD.zra_qr_url
+  ) THEN
+    RAISE EXCEPTION 'Fiscalized ZRA receipt details cannot be modified';
+  END IF;
+
   IF OLD.status = 'confirmed' AND (
        NEW.status NOT IN ('confirmed', 'reversed')
+       OR (OLD.zra_fiscalized = TRUE AND NEW.status = 'reversed')
        OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
        OR NEW.category IS DISTINCT FROM OLD.category
        OR NEW.paid_at IS DISTINCT FROM OLD.paid_at
@@ -948,6 +969,19 @@ BEGIN
     RETURN NEW;
   END IF;
 
+  IF OLD.zra_fiscalized = TRUE AND (
+       NEW.zra_fiscalized IS DISTINCT FROM OLD.zra_fiscalized
+       OR NEW.zra_fiscalization_status IS DISTINCT FROM OLD.zra_fiscalization_status
+       OR NEW.zra_fiscalization_started_at IS DISTINCT FROM OLD.zra_fiscalization_started_at
+       OR NEW.sdc_id IS DISTINCT FROM OLD.sdc_id
+       OR NEW.fiscal_invoice_number IS DISTINCT FROM OLD.fiscal_invoice_number
+       OR NEW.fiscal_signature IS DISTINCT FROM OLD.fiscal_signature
+       OR NEW.vsdc_timestamp IS DISTINCT FROM OLD.vsdc_timestamp
+       OR NEW.zra_qr_url IS DISTINCT FROM OLD.zra_qr_url
+  ) THEN
+    RAISE EXCEPTION 'Fiscalized ZRA invoice details cannot be modified';
+  END IF;
+
   IF OLD.status <> 'DRAFT' THEN
     IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
        OR NEW.source_charge_id IS DISTINCT FROM OLD.source_charge_id
@@ -1167,6 +1201,8 @@ DECLARE
   invoice_vat BIGINT;
   invoice_total BIGINT;
   invoice_status TEXT;
+  invoice_fiscalized BOOLEAN;
+  invoice_fiscal_status TEXT;
 BEGIN
   SELECT * INTO credit_note_row FROM credit_notes WHERE id = p_credit_note_id FOR UPDATE;
   IF NOT FOUND THEN
@@ -1176,9 +1212,15 @@ BEGIN
     RAISE EXCEPTION 'Only draft credit notes can be issued';
   END IF;
 
-  SELECT subtotal_ngwee, vat_amount_ngwee, total_ngwee, status
-  INTO invoice_subtotal, invoice_vat, invoice_total, invoice_status
+  SELECT subtotal_ngwee, vat_amount_ngwee, total_ngwee, status, zra_fiscalized, zra_fiscalization_status
+  INTO invoice_subtotal, invoice_vat, invoice_total, invoice_status, invoice_fiscalized, invoice_fiscal_status
   FROM invoices WHERE id = credit_note_row.invoice_id FOR UPDATE;
+  IF invoice_fiscalized THEN
+    RAISE EXCEPTION 'A fiscalized invoice cannot be credited here until ZRA Smart Invoice credit note fiscalization is supported';
+  END IF;
+  IF invoice_fiscal_status = 'processing' THEN
+    RAISE EXCEPTION 'Wait for invoice fiscalization to finish before issuing a credit note';
+  END IF;
   IF invoice_status IN ('DRAFT', 'VOIDED_BY_CREDIT_NOTE') THEN
     RAISE EXCEPTION 'Credit notes require an issued invoice that has not been fully credited';
   END IF;

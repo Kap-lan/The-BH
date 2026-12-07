@@ -56,9 +56,8 @@ function monthDateStr(offsetMonths = 0) {
 
 async function applySchema(sql) {
   const raw = fs.readFileSync(path.resolve('schema.sql'), 'utf8');
-  for (const stmt of splitSqlStatements(raw)) {
-    await sql(stmt);
-  }
+  const statements = splitSqlStatements(raw);
+  await sql.transaction((txn) => statements.map((stmt) => txn(stmt)));
 }
 
 async function main() {
@@ -69,20 +68,28 @@ async function main() {
     process.exit(1);
   }
 
+  const reset = process.argv.includes('--reset');
+  if (reset && (env.NODE_ENV === 'production' || env.ALLOW_DB_RESET === 'false')) {
+    console.error('Refusing to run --reset when NODE_ENV=production or ALLOW_DB_RESET=false.');
+    process.exit(1);
+  }
+
   const sql = neon(env.DATABASE_URL);
-  console.log('Applying schema.sql to Neon...');
+  console.log('Applying schema.sql to Neon inside a single transaction...');
   await applySchema(sql);
   if (schemaOnly) {
     console.log('Schema applied.');
     return;
   }
 
-  const reset = process.argv.includes('--reset');
   if (reset) {
     console.log('Resetting existing demo data...');
-    await sql`TRUNCATE TABLE sms_logs, payments, charges, tenants, rooms RESTART IDENTITY CASCADE`;
-    await sql`TRUNCATE TABLE invoice_number_counters, credit_note_number_counters`;
-    await sql`ALTER SEQUENCE receipt_seq RESTART WITH 1`;
+    await sql.transaction((txn) => [
+      txn`TRUNCATE TABLE sms_logs, zra_filing_reminders, landlord_expenses, payments, charges, tenants, rooms RESTART IDENTITY CASCADE`,
+      txn`TRUNCATE TABLE invoice_number_counters, credit_note_number_counters`,
+      txn`UPDATE admin_auth_state SET failed_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = 1`,
+      txn`ALTER SEQUENCE receipt_seq RESTART WITH 1`,
+    ]);
   }
 
   const existingRooms = await sql`SELECT COUNT(*)::int AS count FROM rooms`;
@@ -157,6 +164,13 @@ async function main() {
         (${tenantId}::uuid, ${room.id}, 'deposit', ${prevMonth.first}::date, ${prevMonth.first}::date, ${deposit}, 'Security Deposit'),
         (${tenantId}::uuid, ${room.id}, 'rent', ${prevMonth.first}::date, ${prevMonth.due8}::date, ${rent}, 'Monthly Rent'),
         (${tenantId}::uuid, ${room.id}, 'rent', ${currMonth.first}::date, ${currMonth.due8}::date, ${rent}, 'Monthly Rent')
+    `;
+
+    // Track expected security deposit ledger row for every tenant (including unpaid deposits)
+    await sql`
+      INSERT INTO deposits (tenant_id, expected_amount_ngwee)
+      VALUES (${tenantId}::uuid, ${deposit})
+      ON CONFLICT (tenant_id) DO NOTHING
     `;
 
     // Deposit payment if paid
