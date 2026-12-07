@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zoi Boarding House — House Manager</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-wrap">
+        <img src="/logo.svg" alt="" class="brand-logo" width="34" height="34" />
+        <div>
+          <div class="brand">Zoi Boarding House</div>
+          <div class="brand-sub">Room, tenant &amp; rent management</div>
+        </div>
+      </div>
+      <button id="logoutBtn" class="btn-small hidden" type="button">Log out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LOGIN VIEW -->
+    <section id="loginView" class="panel login-panel hidden">
+      <div class="login-brand">
+        <img src="/logo.svg" alt="Zoi Boarding House" width="52" height="52" />
+        <h1>Zoi Boarding House</h1>
+        <p class="muted">Sign in to manage rooms, tenants, rent, and payments.</p>
+      </div>
+      <form id="loginForm" class="stack">
+        <label>
+          <span>Password</span>
+          <input id="loginPassword" type="password" autocomplete="current-password" required />
+        </label>
+        <div id="loginError" class="msg error hidden"></div>
+        <button type="submit" class="btn-primary">Sign in</button>
+      </form>
+      <p class="portal-switch"><a href="/tenant">Are you a tenant? Open Tenant Portal</a></p>
+    </section>
+
+    <!-- APP VIEW -->
+    <section id="appView" class="hidden">
+      <nav class="tabs" aria-label="Main sections">
+        <button class="tab active" data-tab="dashTab" type="button">Home</button>
+        <button class="tab" data-tab="roomsTab" type="button">Rooms</button>
+        <button class="tab" data-tab="tenantsTab" type="button">Tenants</button>
+        <button class="tab" data-tab="payTab" type="button">Log Pay</button>
+        <button class="tab" data-tab="historyTab" type="button">Payments</button>
+        <button class="tab" data-tab="financeTab" type="button">Finance</button>
+        <button class="tab" data-tab="invoicesTab" type="button">Invoices</button>
+        <button class="tab" data-tab="zraTab" type="button">ZRA Tax</button>
+        <button class="tab" data-tab="smsTab" type="button">SMS</button>
+      </nav>
+
+      <div id="globalNotice" class="msg hidden"></div>
+
+      <!-- TAB 0: DASHBOARD -->
+      <section id="dashTab" class="tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>This month at a glance</h2>
+            <input id="dashMonth" type="month" class="month-picker" aria-label="Collection month" />
+          </div>
+          <div class="summary-grid">
+            <div class="summary-box summary-collected">
+              <div class="summary-label">Collected (<span id="dashMonthLabel"></span>)</div>
+              <div id="dashCollectedTotal" class="summary-value amount-ok">K0.00</div>
+              <div id="dashCollectedSub" class="item-sub"></div>
+              <div id="dashCollectedMethods" class="item-sub"></div>
+            </div>
+            <div class="summary-box summary-outstanding">
+              <div class="summary-label">Total Outstanding</div>
+              <div id="dashOutstandingTotal" class="summary-value amount-due">K0.00</div>
+              <div id="dashOutstandingSub" class="item-sub"></div>
+              <div id="dashStatusCounts" class="item-sub"></div>
+            </div>
+            <div class="summary-box summary-collected">
+              <div class="summary-label">ZRA Tax Reserve</div>
+              <div id="dashTaxReserve" class="summary-value">K0.00</div>
+              <div class="item-sub">Rental income tax on rent received this month</div>
+            </div>
+            <div class="summary-box summary-outstanding">
+              <div class="summary-label">Net Spendable Rent Cash</div>
+              <div id="dashNetCash" class="summary-value amount-ok">K0.00</div>
+              <div id="dashOperatingExpenses" class="item-sub"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Room occupancy</h2>
+            <button id="clearRoomFilterBtn" type="button" class="btn-small hidden">Show all rooms</button>
+          </div>
+          <p class="muted">Tap a room to filter tenants below.</p>
+          <div id="dashRoomsList" class="list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Tenant rent status</h2>
+            <span id="dashFilterLabel" class="muted"></span>
+          </div>
+          <div class="filter-row" role="group" aria-label="Filter by status">
+            <button type="button" class="filter-btn active" data-status-filter="all">All</button>
+            <button type="button" class="filter-btn" data-status-filter="overdue">Overdue</button>
+            <button type="button" class="filter-btn" data-status-filter="partial">Partial</button>
+            <button type="button" class="filter-btn" data-status-filter="paid">Paid</button>
+          </div>
+          <div id="dashTenantsList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- ROOM MANAGEMENT -->
+      <section id="roomsTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Manage Rooms</h2>
+            <button id="toggleRoomForm" type="button" class="btn-small">+ Add Room</button>
+          </div>
+          <form id="roomForm" class="stack subform hidden">
+            <div class="row-2">
+              <label>
+                <span>Room Name / No.</span>
+                <input id="roomNumber" type="text" placeholder="e.g. Room 6" required />
+              </label>
+              <label>
+                <span>Beds (Capacity)</span>
+                <input id="roomCapacity" type="number" min="1" value="4" required />
+              </label>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Rent / Bed (ZMW)</span>
+                <input id="roomRent" type="number" min="1" step="0.01" placeholder="850" required />
+              </label>
+              <label>
+                <span>Deposit (ZMW)</span>
+                <input id="roomDeposit" type="number" min="0" step="0.01" placeholder="850" />
+              </label>
+            </div>
+            <button type="submit" class="btn-primary">Save Room</button>
+          </form>
+          <p class="muted">Rooms with tenant or charge history cannot be deleted.</p>
+          <div id="managedRoomsList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- LOG PAYMENT -->
+      <section id="payTab" class="tab-panel hidden">
+        <div class="panel">
+          <h2>Log a Payment</h2>
+          <form id="paymentForm" class="stack">
+            <label>
+              <span>Tenant</span>
+              <select id="payTenant" required>
+                <option value="">Select tenant...</option>
+              </select>
+            </label>
+
+            <div id="tenantBalanceBox" class="balance-box hidden"></div>
+
+            <div class="row-2">
+              <label>
+                <span>For</span>
+                <select id="payCategory">
+                  <option value="rent">Monthly Rent</option>
+                  <option value="deposit">Security Deposit</option>
+                </select>
+              </label>
+              <label>
+                <span>Amount (ZMW)</span>
+                <input id="payAmount" type="number" step="0.01" min="1" inputmode="decimal" placeholder="e.g. 800" required />
+              </label>
+            </div>
+
+            <div class="row-2">
+              <label>
+                <span>Method</span>
+                <select id="payMethod">
+                  <option value="mtn">MTN MoMo</option>
+                  <option value="airtel">Airtel Money</option>
+                  <option value="cash">Cash</option>
+                </select>
+              </label>
+              <label>
+                <span>Payment Date</span>
+                <input id="payDate" type="date" required />
+              </label>
+            </div>
+
+            <label>
+              <span>Reference <span id="refHint" class="muted">(required for MoMo)</span></span>
+              <input id="payReference" type="text" placeholder="e.g. MP261126.1234.A12345" />
+            </label>
+
+            <label>
+              <span>Notes (optional)</span>
+              <input id="payNotes" type="text" placeholder="e.g. Paid balance for Nov" />
+            </label>
+
+            <button type="submit" class="btn-primary">Save Payment</button>
+          </form>
+          <div id="lastReceiptBanner" class="balance-box receipt-banner hidden"></div>
+        </div>
+      </section>
+
+      <!-- TENANT MANAGEMENT -->
+      <section id="tenantsTab" class="tab-panel hidden">
+        <div class="panel">
+          <h2>Generate Monthly Rent</h2>
+          <p class="muted">Adds rent charges (due on the 8th) for active tenants. Safe to click twice—it will not double-charge.</p>
+          <form id="generateForm" class="inline-form">
+            <input id="generateMonth" type="month" required />
+            <button type="submit" class="btn-secondary">Generate Charges</button>
+          </form>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Available Rooms</h2>
+          </div>
+          <p class="muted">Choose an available room to start adding a tenant.</p>
+          <div id="roomsList" class="list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Current tenants</h2>
+            <button id="toggleTenantForm" type="button" class="btn-small">+ Add Tenant</button>
+          </div>
+          <form id="tenantForm" class="stack subform hidden">
+            <label>
+              <span>Room</span>
+              <select id="tenantRoom" required></select>
+            </label>
+            <div class="row-2">
+              <label>
+                <span>Full Name</span>
+                <input id="tenantName" type="text" placeholder="e.g. Mutale Banda" required />
+              </label>
+              <label>
+                <span>Phone (+260)</span>
+                <input id="tenantPhone" type="tel" placeholder="0977123456" required />
+              </label>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Move-in Date</span>
+                <input id="tenantMoveIn" type="date" required />
+              </label>
+              <label>
+                <span>Due Day of Month</span>
+                <input id="tenantDueDay" type="number" min="1" max="28" value="8" required />
+              </label>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Security Deposit (ZMW)</span>
+                <input id="tenantDeposit" type="number" min="0" step="0.01" placeholder="0" />
+              </label>
+              <label class="checkbox-label">
+                <input id="tenantChargeMonth" type="checkbox" checked />
+                <span>Charge current month rent</span>
+              </label>
+            </div>
+            <button type="submit" class="btn-primary">Save Tenant</button>
+          </form>
+          <div id="tenantsList" class="list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Tenant suggestions</h2>
+            <button id="refreshSuggestionsBtn" type="button" class="btn-small">Refresh</button>
+          </div>
+          <p class="muted">Suggestions submitted through the Tenant Portal, shown newest first.</p>
+          <div id="tenantSuggestionsList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PAYMENTS HISTORY -->
+      <section id="historyTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Recent Payments</h2>
+            <button id="refreshPaymentsBtn" type="button" class="btn-small">Refresh</button>
+          </div>
+          <div id="paymentsList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: FINANCE -->
+      <section id="financeTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Operating expenses</h2>
+          </div>
+          <p class="muted">Expenses are tracked for landlord reporting and do not reduce taxable gross rent.</p>
+          <form id="expenseForm" class="form-grid">
+            <div class="row-2">
+              <label>
+                <span>Date</span>
+                <input id="expenseDate" type="date" required />
+              </label>
+              <label>
+                <span>Category</span>
+                <input id="expenseCategory" type="text" maxlength="80" placeholder="Repairs, utilities..." required />
+              </label>
+            </div>
+            <label>
+              <span>Amount (ZMW)</span>
+              <input id="expenseAmount" type="number" min="0.01" step="0.01" required />
+            </label>
+            <label>
+              <span>Notes (optional)</span>
+              <input id="expenseNotes" type="text" maxlength="500" />
+            </label>
+            <button type="submit" class="btn-primary">Record Expense</button>
+          </form>
+          <div id="expensesList" class="list"></div>
+          <div class="panel-head"><h2>Security deposit ledger adjustment</h2></div>
+          <p class="muted">Refunds and forfeitures reduce the refundable balance. Only forfeitures applied to rent count as taxable rent income.</p>
+          <form id="depositAdjustmentForm" class="form-grid">
+            <label><span>Tenant</span><select id="depositTenant" required></select></label>
+            <div class="row-2">
+              <label>
+                <span>Adjustment type</span>
+                <select id="depositAdjustmentType" required>
+                  <option value="refund">Refund to tenant</option>
+                  <option value="forfeiture_rent">Forfeiture applied to unpaid rent</option>
+                  <option value="forfeiture_damages">Forfeiture applied to damages</option>
+                </select>
+              </label>
+              <label><span>Amount (ZMW)</span><input id="depositAdjustmentAmount" type="number" min="0.01" step="0.01" required /></label>
+            </div>
+            <label><span>Effective date</span><input id="depositAdjustmentDate" type="date" required /></label>
+            <label><span>Reason / reference</span><input id="depositAdjustmentNotes" type="text" maxlength="500" required /></label>
+            <button type="submit" class="btn-secondary">Record deposit adjustment</button>
+          </form>
+          <div class="panel-head"><h2>Deposit ledger history</h2></div>
+          <div id="depositLedgerList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: INVOICES -->
+      <section id="invoicesTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head"><h2>Create rent invoice</h2></div>
+          <p class="muted">Generated monthly rent charges create issued invoices automatically. Use this form for manual or semester invoices; drafts receive a sequential number only when issued.</p>
+          <form id="invoiceForm" class="form-grid">
+            <label>
+              <span>Tenant</span>
+              <select id="invoiceTenant" required></select>
+            </label>
+            <div class="row-2">
+              <label>
+                <span>Billing period start</span>
+                <input id="invoicePeriodStart" type="date" required />
+              </label>
+              <label>
+                <span>Billing period end</span>
+                <input id="invoicePeriodEnd" type="date" required />
+              </label>
+            </div>
+            <div class="row-2">
+              <label>
+                <span>Due date</span>
+                <input id="invoiceDueDate" type="date" required />
+              </label>
+              <label>
+                <span>Rent amount (ZMW)</span>
+                <input id="invoiceRentAmount" type="number" min="0.01" step="0.01" required />
+              </label>
+            </div>
+            <button type="submit" class="btn-primary">Save draft invoice</button>
+          </form>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Invoice history</h2></div>
+          <div id="invoicesList" class="list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Record a credit note</h2></div>
+          <p class="muted">Use a credit note to record a billing correction. Credit notes are linked to an issued invoice.</p>
+          <form id="creditNoteForm" class="form-grid">
+            <label><span>Issued invoice</span><select id="creditInvoice" required></select></label>
+            <div class="row-2">
+              <label><span>Credit amount (ZMW)</span><input id="creditAmount" type="number" min="0.01" step="0.01" required /></label>
+              <label><span>VAT credit (ZMW)</span><input id="creditVatAmount" type="number" min="0" step="0.01" value="0" required /></label>
+            </div>
+            <label><span>Reason</span><input id="creditReason" type="text" maxlength="500" required /></label>
+            <button type="submit" class="btn-secondary">Save credit note draft</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 7: ZRA RETURNS & SMART INVOICE -->
+      <section id="zraTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Monthly ZRA rental return</h2>
+            <input id="zraMonth" type="month" class="month-picker" aria-label="ZRA return month" />
+          </div>
+          <p class="muted">Based on rent received in Zambia-local time. Returns and payment are due by the 14th of the following month. Deposit forfeitures used to settle rent are shown separately. Automated landlord reminders run on the 1st, 10th, and 13th.</p>
+          <div id="zraNilReturnNotice" class="msg warning hidden" role="status"></div>
+          <div id="zraReturnError" class="msg error hidden" role="alert"></div>
+          <div id="zraReturnSummary" class="summary-grid">
+            <div class="summary-box"><div class="summary-label">Gross rent received</div><div id="zraGrossRent" class="summary-value">K0.00</div></div>
+            <div class="summary-box"><div class="summary-label">Rent from deposit forfeitures</div><div id="zraForfeitures" class="summary-value">K0.00</div></div>
+            <div class="summary-box"><div class="summary-label">Cumulative YTD rent</div><div id="zraYtdRent" class="summary-value">K0.00</div></div>
+            <div class="summary-box"><div class="summary-label">Rental tax due this month</div><div id="zraTaxDue" class="summary-value amount-ok">K0.00</div></div>
+          </div>
+          <div id="zraReturnMeta" class="item-sub"></div>
+          <div class="zra-actions" style="margin-top: 12px;">
+            <button id="zraLoadReturnBtn" class="btn-primary" type="button">Refresh return</button>
+            <a id="zraCsvExport" class="btn-secondary btn-link-block" href="#">Download CSV</a>
+            <a id="zraJsonExport" class="btn-secondary btn-link-block" href="#">Download JSON</a>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Landlord and Smart Invoice profile</h2></div>
+          <p class="muted">Add the legal details used on ZRA return summaries. Production or sandbox fiscalization runs only when enabled and configured with an HTTPS provider endpoint.</p>
+          <form id="zraProfileForm" class="form-grid">
+            <label><span>Landlord legal name</span><input id="zraLegalName" type="text" maxlength="200" /></label>
+            <div class="row-2">
+              <label><span>PACRA registration number</span><input id="zraPacraRegNo" type="text" maxlength="100" /></label>
+              <label><span>10-digit ZRA TPIN</span><input id="zraTpin" type="text" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" /></label>
+            </div>
+            <label class="checkbox-label">
+              <input id="zraFiscalizationEnabled" type="checkbox" />
+              <span>Enable Smart Invoice fiscalization</span>
+            </label>
+            <label>
+              <span>Fiscalization mode</span>
+              <select id="zraFiscalizationMode">
+                <option value="mock">Mock (no fiscal codes or QR)</option>
+                <option value="sandbox">Sandbox provider</option>
+                <option value="production">Production provider</option>
+              </select>
+            </label>
+            <button type="submit" class="btn-primary">Save ZRA profile</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 8: SMS REMINDERS & ALERTS -->
+      <section id="smsTab" class="tab-panel hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>SMS Reminders</h2>
+            <span id="smsModeBadge" class="badge">mock</span>
+          </div>
+          <p class="muted">
+            Daily job runs at 09:00 AM Zambia time. Placeholders:
+            <code>{{name}}</code>, <code>{{room}}</code>, <code>{{amount}}</code>,
+            <code>{{due_date}}</code>, <code>{{days_overdue}}</code>, <code>{{method}}</code>,
+            <code>{{receipt}}</code>, <code>{{house}}</code>
+          </p>
+          <div class="row-2">
+            <button id="runRemindersBtn" type="button" class="btn-primary">Run Reminders Now</button>
+            <button id="refreshSmsBtn" type="button" class="btn-secondary">Refresh SMS Logs</button>
+          </div>
+          <div id="smsRunSummary" class="balance-box hidden" style="margin-top: 10px;"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Editable Message Templates</h2>
+          <div id="smsTemplatesList" class="stack"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Recent SMS Log</h2>
+          <div id="smsLogsList" class="list"></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- RECEIPT MODAL -->
+  <div id="receiptModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="receiptTitle">
+    <div class="modal-sheet">
+      <div id="receiptCard" class="receipt-card"></div>
+      <div class="receipt-actions">
+        <a id="receiptWhatsappBtn" class="btn-primary btn-link-block" href="#" target="_blank" rel="noopener">Send on WhatsApp</a>
+        <button id="receiptShareBtn" type="button" class="btn-secondary">Share / Copy</button>
+        <button id="receiptPrintBtn" type="button" class="btn-secondary">Print / PDF</button>
+        <button id="receiptFiscalizeBtn" type="button" class="btn-secondary hidden">Fiscalize receipt</button>
+        <button id="receiptCloseBtn" type="button" class="btn-secondary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

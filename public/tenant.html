@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zoi Boarding House — Tenant Portal</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-wrap">
+        <img src="/logo.svg" alt="" class="brand-logo" width="34" height="34" />
+        <div>
+          <div class="brand">Zoi Boarding House</div>
+          <div class="brand-sub">Tenant Portal</div>
+        </div>
+      </div>
+      <button id="tenantLogoutBtn" class="btn-small hidden" type="button">Log out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TENANT SIGN IN -->
+    <section id="tenantLoginView" class="panel login-panel hidden">
+      <div class="login-brand">
+        <img src="/logo.svg" alt="Zoi Boarding House" width="52" height="52" />
+        <h1>Tenant Portal</h1>
+        <p class="muted">Sign in with your phone number and 6-digit PIN to view your rent balance and receipts.</p>
+      </div>
+      <form id="tenantLoginForm" class="stack">
+        <label>
+          <span>Phone Number</span>
+          <input id="tenantLoginPhone" type="tel" placeholder="e.g. 0977100001" autocomplete="tel" required />
+        </label>
+        <label>
+          <span>6-Digit PIN</span>
+          <input id="tenantLoginPin" type="password" inputmode="numeric" maxlength="6" placeholder="••••••" required />
+        </label>
+        <div id="tenantLoginError" class="msg error hidden"></div>
+        <button type="submit" class="btn-primary">View My Rent</button>
+      </form>
+      <p class="portal-switch"><a href="/">Owner / Caretaker? Sign in here</a></p>
+    </section>
+
+    <!-- TENANT DASHBOARD -->
+    <section id="tenantDashView" class="hidden">
+      <div id="tenantNotice" class="msg hidden"></div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h1 id="tName" style="margin-bottom: 2px;">—</h1>
+            <div id="tMeta" class="muted" style="margin-bottom: 0;"></div>
+          </div>
+          <span id="tStatusPill"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>My Balance</h2>
+        <div class="summary-grid">
+          <div class="summary-box summary-outstanding">
+            <div class="summary-label">Rent Owed</div>
+            <div id="tRentOwed" class="summary-value">K0.00</div>
+            <div id="tDueInfo" class="item-sub"></div>
+          </div>
+          <div class="summary-box summary-collected">
+            <div class="summary-label">Security Deposit</div>
+            <div id="tDepositOwed" class="summary-value">Settled</div>
+            <div id="tMonthlyRent" class="item-sub"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Pay Rent</h2>
+        <p class="muted">
+          Pay via <strong>MTN MoMo</strong> or <strong>Airtel Money</strong> to the caretaker and keep your transaction reference for a receipt.
+        </p>
+        <label>
+          <span>Mobile money number for a future payment prompt</span>
+          <input
+            id="tenantPromptPhone"
+            type="tel"
+            inputmode="tel"
+            autocomplete="tel"
+            maxlength="13"
+            placeholder="e.g. 0977100001 or +260977100001"
+            aria-describedby="tenantPromptStatus"
+          />
+        </label>
+        <p id="tenantPromptStatus" class="muted">
+          Lenco checkout is not connected. No prompt is sent, and this app does not store the number.
+        </p>
+        <button type="button" class="btn-secondary" disabled style="width: 100%; opacity: 0.7;">
+          Send payment prompt (not available yet)
+        </button>
+      </div>
+
+      <div class="panel">
+        <h2>Share a Suggestion</h2>
+        <p class="muted">Have an idea or something that could be improved? Send a note to management.</p>
+        <form id="tenantSuggestionForm" class="stack">
+          <label>
+            <span>Topic</span>
+            <select id="tenantSuggestionCategory" required>
+              <option value="maintenance">Maintenance</option>
+              <option value="billing">Rent or billing</option>
+              <option value="facilities">Facilities</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          <label>
+            <span>Your suggestion</span>
+            <textarea
+              id="tenantSuggestionMessage"
+              class="tenant-suggestion-message"
+              rows="4"
+              maxlength="1000"
+              placeholder="Tell us what would make your stay better..."
+              required
+            ></textarea>
+          </label>
+          <p class="muted">Please don't include your payment PIN or passwords. Suggestions are shared with management.</p>
+          <button type="submit" class="btn-primary">Send Suggestion</button>
+        </form>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>My Payments &amp; Receipts</h2>
+          <button id="tRefreshBtn" type="button" class="btn-small">Refresh</button>
+        </div>
+        <div id="tPaymentsList" class="list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- RECEIPT MODAL -->
+  <div id="receiptModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="receiptTitle">
+    <div class="modal-sheet">
+      <div id="receiptCard" class="receipt-card"></div>
+      <div class="receipt-actions">
+        <button id="receiptShareBtn" type="button" class="btn-primary">Share / Copy</button>
+        <button id="receiptPrintBtn" type="button" class="btn-secondary">Print / PDF</button>
+        <button id="receiptCloseBtn" type="button" class="btn-secondary" style="grid-column: 1 / -1;">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/tenant.js"></script>
+</body>
+</html>

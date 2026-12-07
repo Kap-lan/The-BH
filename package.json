@@ -1,0 +1,26 @@
+{
+  "name": "boarding-house-rent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "setup-secrets": "node scripts/setup-secrets.mjs",
+    "migrate": "node scripts/seed.mjs --schema-only",
+    "seed": "node scripts/seed.mjs",
+    "test:sql": "node --test scripts/split-sql.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "hono": "^4.6.14",
+    "qrcode-generator": "^2.0.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250124.0",
+    "@types/qrcode-generator": "^0.0.16",
+    "typescript": "^5.7.3",
+    "wrangler": "^3.105.0"
+  }
+}

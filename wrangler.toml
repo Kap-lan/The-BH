@@ -1,0 +1,11 @@
+name = "boarding-house-rent"
+main = "src/index.ts"
+compatibility_date = "2025-01-15"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Daily at 07:00 UTC (09:00 AM Africa/Lusaka time)
+[triggers]
+crons = ["0 7 * * *"]

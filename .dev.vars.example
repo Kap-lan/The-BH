@@ -1,0 +1,14 @@
+# Copy this file to .dev.vars (or run: npm run setup-secrets)
+DATABASE_URL="postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require"
+ENCRYPTION_KEY="base64-encoded-32-byte-key"
+SESSION_SECRET="base64-encoded-32-byte-secret"
+ADMIN_PASSWORD_HASH="pbkdf2:100000:saltBase64:hashBase64"
+
+# Optional customization & SMS (Africa's Talking)
+HOUSE_NAME="Zoi Boarding House"
+# SMS_MODE: "mock" (free local log), "sandbox" (AT sandbox), or "live" (real SMS)
+SMS_MODE="mock"
+ADMIN_PHONE="+260977000000"
+AT_USERNAME=""
+AT_API_KEY=""
+AT_SENDER_ID=""
