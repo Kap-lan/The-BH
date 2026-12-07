@@ -11,13 +11,22 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-wrap">
-        <img src="/logo.svg" alt="" class="brand-logo" width="34" height="34" />
+        <img src="/logo.svg" alt="" class="brand-logo" width="36" height="36" />
         <div>
           <div class="brand">Zoi Boarding House</div>
           <div class="brand-sub">Room, tenant &amp; rent management</div>
         </div>
       </div>
-      <button id="logoutBtn" class="btn-small hidden" type="button">Log out</button>
+      <div class="topbar-actions">
+        <button id="quickPayTopBtn" class="btn-topbar-pay hidden" type="button" title="Log a payment">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+          <span>Log Pay</span>
+        </button>
+        <button id="quickRefreshTopBtn" class="btn-icon-only hidden" type="button" title="Refresh data" aria-label="Refresh data">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button id="logoutBtn" class="btn-small hidden" type="button">Log out</button>
+      </div>
     </div>
   </header>
 
@@ -25,90 +34,158 @@
     <!-- LOGIN VIEW -->
     <section id="loginView" class="panel login-panel hidden">
       <div class="login-brand">
-        <img src="/logo.svg" alt="Zoi Boarding House" width="52" height="52" />
+        <img src="/logo.svg" alt="Zoi Boarding House" width="56" height="56" />
+        <div><span class="login-badge login-badge-admin">House Manager</span></div>
         <h1>Zoi Boarding House</h1>
-        <p class="muted">Sign in to manage rooms, tenants, rent, and payments.</p>
+        <p class="muted">Sign in to manage rooms, tenants, rent, ZRA tax returns, and SMS reminders.</p>
       </div>
       <form id="loginForm" class="stack">
         <label>
           <span>Password</span>
-          <input id="loginPassword" type="password" autocomplete="current-password" required />
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Enter manager password" required />
         </label>
-        <div id="loginError" class="msg error hidden"></div>
+        <div id="loginError" class="msg error hidden" role="alert"></div>
         <button type="submit" class="btn-primary">Sign in</button>
       </form>
-      <p class="portal-switch"><a href="/tenant">Are you a tenant? Open Tenant Portal</a></p>
+      <p class="portal-switch"><a href="/tenant">Are you a tenant? Open Tenant Portal &rarr;</a></p>
     </section>
 
     <!-- APP VIEW -->
     <section id="appView" class="hidden">
-      <nav class="tabs" aria-label="Main sections">
-        <button class="tab active" data-tab="dashTab" type="button">Home</button>
-        <button class="tab" data-tab="roomsTab" type="button">Rooms</button>
-        <button class="tab" data-tab="tenantsTab" type="button">Tenants</button>
-        <button class="tab" data-tab="payTab" type="button">Log Pay</button>
-        <button class="tab" data-tab="historyTab" type="button">Payments</button>
-        <button class="tab" data-tab="financeTab" type="button">Finance</button>
-        <button class="tab" data-tab="invoicesTab" type="button">Invoices</button>
-        <button class="tab" data-tab="zraTab" type="button">ZRA Tax</button>
-        <button class="tab" data-tab="smsTab" type="button">SMS</button>
+      <nav class="tabs" id="mainTabs" aria-label="Main sections">
+        <span class="tab-indicator" aria-hidden="true"></span>
+        <button class="tab active" data-tab="dashTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="tab" data-tab="roomsTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path d="M2 15h20"/><path d="M4 11V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"/><path d="M2 18v2M22 18v2"/></svg>
+          <span>Rooms</span>
+        </button>
+        <button class="tab" data-tab="tenantsTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Tenants</span>
+        </button>
+        <button class="tab" data-tab="payTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/><path d="M7 15h3"/></svg>
+          <span>Log Pay</span>
+        </button>
+        <button class="tab" data-tab="historyTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+          <span>Payments</span>
+        </button>
+        <button class="tab" data-tab="financeTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 4 3 5-6"/></svg>
+          <span>Finance</span>
+        </button>
+        <button class="tab" data-tab="invoicesTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+          <span>Invoices</span>
+        </button>
+        <button class="tab" data-tab="zraTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span>ZRA Tax</span>
+        </button>
+        <button class="tab" data-tab="smsTab" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>SMS</span>
+        </button>
       </nav>
 
-      <div id="globalNotice" class="msg hidden"></div>
+      <div id="globalNotice" class="msg toast-msg hidden" role="status" aria-live="polite"></div>
 
       <!-- TAB 0: DASHBOARD -->
       <section id="dashTab" class="tab-panel">
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <div class="panel-head">
-            <h2>This month at a glance</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+              </span>
+              <h2>This month at a glance</h2>
+            </div>
             <input id="dashMonth" type="month" class="month-picker" aria-label="Collection month" />
           </div>
-          <div class="summary-grid">
+          <div class="summary-grid summary-grid-4">
             <div class="summary-box summary-collected">
-              <div class="summary-label">Collected (<span id="dashMonthLabel"></span>)</div>
+              <div class="summary-label-row">
+                <div class="summary-label">Collected (<span id="dashMonthLabel"></span>)</div>
+                <span class="summary-kpi-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+                </span>
+              </div>
               <div id="dashCollectedTotal" class="summary-value amount-ok">K0.00</div>
               <div id="dashCollectedSub" class="item-sub"></div>
               <div id="dashCollectedMethods" class="item-sub"></div>
             </div>
             <div class="summary-box summary-outstanding">
-              <div class="summary-label">Total Outstanding</div>
+              <div class="summary-label-row">
+                <div class="summary-label">Total Outstanding</div>
+                <span class="summary-kpi-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+                </span>
+              </div>
               <div id="dashOutstandingTotal" class="summary-value amount-due">K0.00</div>
               <div id="dashOutstandingSub" class="item-sub"></div>
               <div id="dashStatusCounts" class="item-sub"></div>
             </div>
-            <div class="summary-box summary-collected">
-              <div class="summary-label">ZRA Tax Reserve</div>
+            <div class="summary-box summary-tax">
+              <div class="summary-label-row">
+                <div class="summary-label">ZRA Tax Reserve</div>
+                <span class="summary-kpi-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+                </span>
+              </div>
               <div id="dashTaxReserve" class="summary-value">K0.00</div>
               <div class="item-sub">Rental income tax on rent received this month</div>
             </div>
-            <div class="summary-box summary-outstanding">
-              <div class="summary-label">Net Spendable Rent Cash</div>
+            <div class="summary-box summary-net">
+              <div class="summary-label-row">
+                <div class="summary-label">Net Spendable Rent Cash</div>
+                <span class="summary-kpi-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
+                </span>
+              </div>
               <div id="dashNetCash" class="summary-value amount-ok">K0.00</div>
               <div id="dashOperatingExpenses" class="item-sub"></div>
             </div>
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <div class="panel-head">
-            <h2>Room occupancy</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-teal" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 18v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path d="M2 15h20"/><path d="M4 11V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"/></svg>
+              </span>
+              <h2>Room occupancy</h2>
+            </div>
             <button id="clearRoomFilterBtn" type="button" class="btn-small hidden">Show all rooms</button>
           </div>
-          <p class="muted">Tap a room to filter tenants below.</p>
+          <p class="muted">Tap a room to filter tenants across the board.</p>
           <div id="dashRoomsList" class="list"></div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-copper">
           <div class="panel-head">
-            <h2>Tenant rent status</h2>
-            <span id="dashFilterLabel" class="muted"></span>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-copper" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+              </span>
+              <h2>Tenant rent status</h2>
+            </div>
+            <span id="dashFilterLabel" class="badge badge-rent">All rooms</span>
+          </div>
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="dashTenantSearch" type="search" class="search-input" placeholder="Search tenant, room, or phone..." aria-label="Search tenants on dashboard" />
           </div>
           <div class="filter-row" role="group" aria-label="Filter by status">
-            <button type="button" class="filter-btn active" data-status-filter="all">All</button>
-            <button type="button" class="filter-btn" data-status-filter="overdue">Overdue</button>
-            <button type="button" class="filter-btn" data-status-filter="partial">Partial</button>
-            <button type="button" class="filter-btn" data-status-filter="upcoming">Upcoming</button>
-            <button type="button" class="filter-btn" data-status-filter="paid">Paid</button>
+            <button type="button" class="filter-btn active" data-status-filter="all">All <span class="filter-count" data-filter-count="all">0</span></button>
+            <button type="button" class="filter-btn" data-status-filter="overdue">Overdue <span class="filter-count" data-filter-count="overdue">0</span></button>
+            <button type="button" class="filter-btn" data-status-filter="partial">Partial <span class="filter-count" data-filter-count="partial">0</span></button>
+            <button type="button" class="filter-btn" data-status-filter="upcoming">Upcoming <span class="filter-count" data-filter-count="upcoming">0</span></button>
+            <button type="button" class="filter-btn" data-status-filter="paid">Paid <span class="filter-count" data-filter-count="paid">0</span></button>
           </div>
           <div id="dashTenantsList" class="list"></div>
         </div>
@@ -116,9 +193,14 @@
 
       <!-- ROOM MANAGEMENT -->
       <section id="roomsTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <div class="panel-head">
-            <h2>Manage Rooms</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-teal" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 18v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path d="M2 15h20"/><path d="M4 11V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"/></svg>
+              </span>
+              <h2>Manage Rooms</h2>
+            </div>
             <button id="toggleRoomForm" type="button" class="btn-small">+ Add Room</button>
           </div>
           <form id="roomForm" class="stack subform hidden">
@@ -151,8 +233,15 @@
 
       <!-- LOG PAYMENT -->
       <section id="payTab" class="tab-panel hidden">
-        <div class="panel">
-          <h2>Log a Payment</h2>
+        <div class="panel panel-accent-copper">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-copper" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>
+              </span>
+              <h2>Log a Payment</h2>
+            </div>
+          </div>
           <form id="paymentForm" class="stack">
             <label>
               <span>Tenant</span>
@@ -210,8 +299,15 @@
 
       <!-- TENANT MANAGEMENT -->
       <section id="tenantsTab" class="tab-panel hidden">
-        <div class="panel">
-          <h2>Generate Monthly Rent</h2>
+        <div class="panel panel-accent-gold">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-gold" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9"/><path d="M21 3v6h-6"/></svg>
+              </span>
+              <h2>Generate Monthly Rent</h2>
+            </div>
+          </div>
           <p class="muted">Adds rent charges (due on the 8th) for active tenants. Safe to click twice—it will not double-charge.</p>
           <form id="generateForm" class="inline-form">
             <input id="generateMonth" type="month" required />
@@ -219,7 +315,7 @@
           </form>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <div class="panel-head">
             <h2>Available Rooms</h2>
           </div>
@@ -227,7 +323,7 @@
           <div id="roomsList" class="list"></div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <div class="panel-head">
             <h2>Current tenants</h2>
             <button id="toggleTenantForm" type="button" class="btn-small">+ Add Tenant</button>
@@ -269,12 +365,21 @@
             </div>
             <button type="submit" class="btn-primary">Save Tenant</button>
           </form>
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="tenantsTabSearch" type="search" class="search-input" placeholder="Filter tenants by name, room, or phone..." aria-label="Search current tenants" />
+          </div>
           <div id="tenantsList" class="list"></div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-plum">
           <div class="panel-head">
-            <h2>Tenant suggestions</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-plum" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+              </span>
+              <h2>Tenant suggestions</h2>
+            </div>
             <button id="refreshSuggestionsBtn" type="button" class="btn-small">Refresh</button>
           </div>
           <p class="muted">Suggestions submitted through the Tenant Portal, shown newest first.</p>
@@ -284,10 +389,19 @@
 
       <!-- TAB 3: PAYMENTS HISTORY -->
       <section id="historyTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <div class="panel-head">
-            <h2>Recent Payments</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/></svg>
+              </span>
+              <h2>Recent Payments</h2>
+            </div>
             <button id="refreshPaymentsBtn" type="button" class="btn-small">Refresh</button>
+          </div>
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="paymentsSearch" type="search" class="search-input" placeholder="Search by tenant, receipt no., method, or reference..." aria-label="Search payments" />
           </div>
           <div id="paymentsList" class="list"></div>
           <p id="paymentsMoreNote" class="has-more-note hidden">Showing the latest 50 payments. Older records remain stored in the database.</p>
@@ -296,9 +410,14 @@
 
       <!-- TAB 5: FINANCE -->
       <section id="financeTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-copper">
           <div class="panel-head">
-            <h2>Operating expenses</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-copper" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 4 3 5-6"/></svg>
+              </span>
+              <h2>Operating expenses</h2>
+            </div>
           </div>
           <p class="muted">Expenses are tracked for landlord reporting and do not reduce taxable gross rent.</p>
           <form id="expenseForm" class="form-grid">
@@ -324,7 +443,17 @@
           </form>
           <div id="expensesList" class="list"></div>
           <p id="expensesMoreNote" class="has-more-note hidden">Showing the latest 100 expenses. Older records remain stored in the database.</p>
-          <div class="panel-head"><h2>Security deposit ledger adjustment</h2></div>
+        </div>
+
+        <div class="panel panel-accent-plum">
+          <div class="panel-head">
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-plum" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </span>
+              <h2>Security deposit ledger adjustment</h2>
+            </div>
+          </div>
           <p class="muted">Refunds and forfeitures reduce the refundable balance. Only forfeitures applied to rent count as taxable rent income.</p>
           <form id="depositAdjustmentForm" class="form-grid">
             <label><span>Tenant</span><select id="depositTenant" required></select></label>
@@ -350,7 +479,7 @@
 
       <!-- TAB 6: INVOICES -->
       <section id="invoicesTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <div class="panel-head"><h2>Create rent invoice</h2></div>
           <p class="muted">Generated monthly rent charges create issued invoices automatically. Use this form for manual or semester invoices; drafts receive a sequential number only when issued.</p>
           <form id="invoiceForm" class="form-grid">
@@ -381,12 +510,12 @@
             <button type="submit" class="btn-primary">Save draft invoice</button>
           </form>
         </div>
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <div class="panel-head"><h2>Invoice history</h2></div>
           <div id="invoicesList" class="list"></div>
           <p id="invoicesMoreNote" class="has-more-note hidden">Showing the latest 200 invoices. Older records remain stored in the database.</p>
         </div>
-        <div class="panel">
+        <div class="panel panel-accent-gold">
           <div class="panel-head"><h2>Record a credit note</h2></div>
           <p class="muted">Use a credit note to record a billing correction. Credit notes are linked to an issued invoice.</p>
           <form id="creditNoteForm" class="form-grid">
@@ -403,29 +532,34 @@
 
       <!-- TAB 7: ZRA RETURNS & SMART INVOICE -->
       <section id="zraTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <div class="panel-head">
-            <h2>Monthly ZRA rental return</h2>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-teal" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
+              <h2>Monthly ZRA rental return</h2>
+            </div>
             <input id="zraMonth" type="month" class="month-picker" aria-label="ZRA return month" />
           </div>
           <p class="muted">Based on rent received in Zambia-local time. Returns and payment are due by the 14th of the following month. Deposit forfeitures used to settle rent are shown separately. Automated landlord reminders run on the 1st, 10th, and 13th.</p>
           <div id="zraNilReturnNotice" class="msg warning hidden" role="status"></div>
           <div id="zraReturnError" class="msg error hidden" role="alert"></div>
-          <div id="zraReturnSummary" class="summary-grid">
-            <div class="summary-box"><div class="summary-label">Gross rent received</div><div id="zraGrossRent" class="summary-value">K0.00</div></div>
-            <div class="summary-box"><div class="summary-label">Rent from deposit forfeitures</div><div id="zraForfeitures" class="summary-value">K0.00</div></div>
-            <div class="summary-box"><div class="summary-label">Cumulative YTD rent</div><div id="zraYtdRent" class="summary-value">K0.00</div></div>
-            <div class="summary-box"><div class="summary-label">Rental tax due this month</div><div id="zraTaxDue" class="summary-value amount-ok">K0.00</div></div>
+          <div id="zraReturnSummary" class="summary-grid summary-grid-4">
+            <div class="summary-box summary-collected"><div class="summary-label">Gross rent received</div><div id="zraGrossRent" class="summary-value">K0.00</div></div>
+            <div class="summary-box summary-plum"><div class="summary-label">Rent from deposit forfeitures</div><div id="zraForfeitures" class="summary-value">K0.00</div></div>
+            <div class="summary-box summary-net"><div class="summary-label">Cumulative YTD rent</div><div id="zraYtdRent" class="summary-value">K0.00</div></div>
+            <div class="summary-box summary-tax"><div class="summary-label">Rental tax due this month</div><div id="zraTaxDue" class="summary-value">K0.00</div></div>
           </div>
-          <div id="zraReturnMeta" class="item-sub"></div>
-          <div class="zra-actions" style="margin-top: 12px;">
+          <div id="zraReturnMeta" class="item-sub" style="margin-top: 10px;"></div>
+          <div class="zra-actions" style="margin-top: 14px;">
             <button id="zraLoadReturnBtn" class="btn-primary" type="button">Refresh return</button>
             <a id="zraCsvExport" class="btn-secondary btn-link-block" href="#">Download CSV</a>
             <a id="zraJsonExport" class="btn-secondary btn-link-block" href="#">Download JSON</a>
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <div class="panel-head"><h2>Landlord and Smart Invoice profile</h2></div>
           <p class="muted">Add the legal details used on ZRA return summaries. Production or sandbox fiscalization runs only when enabled and configured with an HTTPS provider endpoint.</p>
           <form id="zraProfileForm" class="form-grid">
@@ -450,7 +584,7 @@
           </form>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-gold">
           <div class="panel-head">
             <h2>Filing reminder log</h2>
             <button id="zraRunReminderBtn" type="button" class="btn-small">Check / Retry Reminder</button>
@@ -462,30 +596,40 @@
 
       <!-- TAB 8: SMS REMINDERS & ALERTS -->
       <section id="smsTab" class="tab-panel hidden">
-        <div class="panel">
+        <div class="panel panel-accent-gold">
           <div class="panel-head">
-            <h2>SMS Reminders</h2>
-            <span id="smsModeBadge" class="badge">mock</span>
+            <div class="panel-title-wrap">
+              <span class="panel-icon panel-icon-gold" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              </span>
+              <h2>SMS Reminders</h2>
+            </div>
+            <span id="smsModeBadge" class="badge badge-draft">mock</span>
           </div>
-          <p class="muted">
-            Daily job runs at 09:00 AM Zambia time. Placeholders:
-            <code>{{name}}</code>, <code>{{room}}</code>, <code>{{amount}}</code>,
-            <code>{{due_date}}</code>, <code>{{days_overdue}}</code>, <code>{{method}}</code>,
-            <code>{{receipt}}</code>, <code>{{house}}</code>
-          </p>
+          <p class="muted" style="margin-bottom: 4px;">Daily job runs at 09:00 AM Zambia time. Available message placeholders:</p>
+          <div class="placeholder-chips">
+            <code>{{name}}</code>
+            <code>{{room}}</code>
+            <code>{{amount}}</code>
+            <code>{{due_date}}</code>
+            <code>{{days_overdue}}</code>
+            <code>{{method}}</code>
+            <code>{{receipt}}</code>
+            <code>{{house}}</code>
+          </div>
           <div class="row-2">
             <button id="runRemindersBtn" type="button" class="btn-primary">Run Reminders Now</button>
             <button id="refreshSmsBtn" type="button" class="btn-secondary">Refresh SMS Logs</button>
           </div>
-          <div id="smsRunSummary" class="balance-box hidden" style="margin-top: 10px;"></div>
+          <div id="smsRunSummary" class="balance-box hidden" style="margin-top: 12px;"></div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-teal">
           <h2>Editable Message Templates</h2>
           <div id="smsTemplatesList" class="stack"></div>
         </div>
 
-        <div class="panel">
+        <div class="panel panel-accent-emerald">
           <h2>Recent SMS Log</h2>
           <div id="smsLogsList" class="list"></div>
           <p id="smsLogsMoreNote" class="has-more-note hidden">Showing the latest 40 SMS entries. Older logs remain stored in the database.</p>

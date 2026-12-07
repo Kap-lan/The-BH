@@ -16,6 +16,9 @@ const state = {
   dashboard: null,
   statusFilter: 'all',
   roomFilterId: null,
+  dashSearch: '',
+  tenantsSearch: '',
+  paymentsSearch: '',
   activeReceipt: null,
   smsTemplates: [],
   smsLogs: [],
@@ -51,14 +54,47 @@ function newIdempotencyKey() {
   return `pay-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+const AVATAR_TONES = ['emerald', 'teal', 'copper', 'gold', 'plum'];
+
+function avatarHtml(name) {
+  const clean = String(name || '?').trim();
+  const parts = clean.split(/\s+/).filter(Boolean);
+  const initials = parts.length >= 2
+    ? `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
+    : clean.slice(0, 2).toUpperCase() || '?';
+  let hash = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    hash = (hash * 31 + clean.charCodeAt(i)) | 0;
+  }
+  const tone = AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
+  return `<span class="avatar avatar-${tone}" aria-hidden="true">${escapeHtml(initials)}</span>`;
+}
+
+function methodBadgeHtml(method) {
+  const m = String(method || '').toLowerCase();
+  if (m === 'mtn') return '<span class="badge badge-mtn">MTN MoMo</span>';
+  if (m === 'airtel') return '<span class="badge badge-airtel">Airtel Money</span>';
+  if (m === 'cash') return '<span class="badge badge-cash">Cash</span>';
+  return `<span class="badge">${escapeHtml(method)}</span>`;
+}
+
+function categoryBadgeHtml(category) {
+  const c = String(category || '').toLowerCase();
+  if (c === 'deposit') return '<span class="badge badge-deposit">Deposit</span>';
+  if (c === 'rent') return '<span class="badge badge-rent">Rent</span>';
+  return `<span class="badge">${escapeHtml(category)}</span>`;
+}
+
 async function withButtonLock(button, fn) {
   if (!button) return fn();
   if (button.disabled) return undefined;
   button.disabled = true;
+  button.classList.add('is-loading');
   try {
     return await fn();
   } finally {
     button.disabled = false;
+    button.classList.remove('is-loading');
   }
 }
 
@@ -171,10 +207,19 @@ function renderInvoices() {
           invoice.status !== 'VOIDED_BY_CREDIT_NOTE' &&
           !invoice.zra_fiscalized &&
           invoice.zra_fiscalization_status !== 'processing';
+        const statusBadgeCls = invoice.status === 'DRAFT'
+          ? 'badge-draft'
+          : invoice.status === 'PAID'
+            ? 'badge-cash'
+            : invoice.status === 'VOIDED_BY_CREDIT_NOTE'
+              ? 'badge-void'
+              : invoice.status === 'PARTIALLY_PAID'
+                ? 'badge-mtn'
+                : 'badge-rent';
         return `
           <div class="list-item">
             <div>
-              <div class="item-title">${escapeHtml(invoice.invoice_number || 'Draft invoice')} <span class="badge">${escapeHtml(invoice.status)}</span></div>
+              <div class="item-title">${escapeHtml(invoice.invoice_number || 'Draft invoice')} <span class="badge ${statusBadgeCls}">${escapeHtml(invoice.status.replace(/_/g, ' '))}</span>${invoice.zra_fiscalized ? ' <span class="badge badge-fiscal">ZRA fiscalized</span>' : ''}</div>
               <div class="item-sub">${escapeHtml(invoice.tenantName)} · ${escapeHtml(invoice.billing_period_start)} to ${escapeHtml(invoice.billing_period_end)} · Due ${escapeHtml(invoice.due_date)}</div>
               <div class="item-sub">${lines.map((line) => escapeHtml(line.description)).join(' · ')}</div>
               <div class="item-sub">Paid ${fmtZmw(invoice.paid_ngwee)} · Credited ${fmtZmw(invoice.credited_ngwee)}</div>
@@ -219,20 +264,62 @@ function renderFinanceTenantSelects() {
   $('depositTenant').innerHTML = options;
 }
 
+function updateTabIndicator(activeBtn) {
+  const nav = $('mainTabs');
+  if (!nav) return;
+  const indicator = nav.querySelector('.tab-indicator');
+  const btn = activeBtn || nav.querySelector('.tab.active');
+  if (!indicator || !btn || btn.offsetWidth === 0) return;
+  indicator.style.width = `${btn.offsetWidth}px`;
+  indicator.style.transform = `translateX(${btn.offsetLeft}px)`;
+  nav.classList.add('has-indicator');
+}
+
 function switchTab(tabId) {
+  let activeBtn = null;
   document.querySelectorAll('.tab').forEach((b) => {
-    b.classList.toggle('active', b.dataset.tab === tabId);
+    const isActive = b.dataset.tab === tabId;
+    b.classList.toggle('active', isActive);
+    b.setAttribute('aria-current', isActive ? 'page' : 'false');
+    if (isActive) activeBtn = b;
   });
   document.querySelectorAll('.tab-panel').forEach((p) => {
-    p.classList.toggle('hidden', p.id !== tabId);
+    const show = p.id === tabId;
+    p.classList.toggle('hidden', !show);
+    if (show) {
+      p.classList.remove('is-switching');
+      void p.offsetWidth;
+      p.classList.add('is-switching');
+    }
   });
+  if (activeBtn) {
+    updateTabIndicator(activeBtn);
+    if (typeof activeBtn.scrollIntoView === 'function' && window.innerWidth <= 1060) {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }
 }
 
 function showNotice(text, type = 'ok') {
   const el = $('globalNotice');
-  el.textContent = text;
-  el.className = `msg ${type}`;
+  const icon = type === 'error'
+    ? '!'
+    : type === 'warning'
+      ? '!'
+      : '✓';
+  el.innerHTML = `<span class="badge" style="background: rgba(255,255,255,0.2); border: none; color: inherit; min-width: 22px; justify-content: center;" aria-hidden="true">${icon}</span><span class="toast-text">${escapeHtml(text)}</span><button type="button" class="toast-close" aria-label="Dismiss notification">&times;</button>`;
+  el.className = `msg toast-msg ${type}`;
   el.classList.remove('hidden');
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  el.style.animation = '';
+  const closeBtn = el.querySelector('.toast-close');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => {
+      clearTimeout(noticeTimeout);
+      el.classList.add('hidden');
+    });
+  }
   clearTimeout(noticeTimeout);
   noticeTimeout = setTimeout(() => el.classList.add('hidden'), 5000);
 }
@@ -258,12 +345,17 @@ function showLogin() {
   $('loginView').classList.remove('hidden');
   $('appView').classList.add('hidden');
   $('logoutBtn').classList.add('hidden');
+  if ($('quickPayTopBtn')) $('quickPayTopBtn').classList.add('hidden');
+  if ($('quickRefreshTopBtn')) $('quickRefreshTopBtn').classList.add('hidden');
 }
 
 async function showApp() {
   $('loginView').classList.add('hidden');
   $('appView').classList.remove('hidden');
   $('logoutBtn').classList.remove('hidden');
+  if ($('quickPayTopBtn')) $('quickPayTopBtn').classList.remove('hidden');
+  if ($('quickRefreshTopBtn')) $('quickRefreshTopBtn').classList.remove('hidden');
+  requestAnimationFrame(() => updateTabIndicator());
   const today = todayIso();
   $('payDate').value = today;
   $('tenantMoveIn').value = today;
@@ -715,21 +807,34 @@ function updateSelectedTenantBalance() {
 function renderTenants() {
   const list = $('tenantsList');
   if (state.tenants.length === 0) {
-    list.innerHTML = '<p class="muted">No active tenants yet.</p>';
+    list.innerHTML = '<div class="empty-state">No active tenants yet. Click <strong>+ Add Tenant</strong> above to add one.</div>';
     return;
   }
-  list.innerHTML = state.tenants
+  const q = state.tenantsSearch.trim().toLowerCase();
+  const visible = q
+    ? state.tenants.filter((t) =>
+        `${t.fullName || ''} ${t.roomNumber || ''} ${t.phone || ''}`.toLowerCase().includes(q)
+      )
+    : state.tenants;
+  if (visible.length === 0) {
+    list.innerHTML = '<div class="empty-state">No tenants match your search.</div>';
+    return;
+  }
+  list.innerHTML = visible
     .map((t) => {
       const owes = t.totalBalanceNgwee > 0;
       return `
         <div class="list-item">
-          <div>
-            <div class="item-title">${escapeHtml(t.fullName)} <span class="badge">${escapeHtml(t.roomNumber || 'Unassigned')}</span></div>
-            <div class="item-sub">${t.phone ? `<a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : 'No phone'} · Due day: ${formatOrdinal(t.dueDay)}</div>
-            <div class="item-sub">Rent bal: ${fmtZmw(t.rentBalanceNgwee)} · Deposit bal: ${fmtZmw(t.depositBalanceNgwee)} · Held: ${fmtZmw(t.depositHeldNgwee)} · ${t.hasPin ? 'PIN set' : 'No PIN'}</div>
-            <div class="tenant-actions-inline">
-              <button type="button" class="btn-pin-link" data-reset-pin="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">${t.hasPin ? 'Reset PIN' : 'Set PIN'}</button>
-              <button type="button" class="btn-danger-link" data-delete-tenant="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">Remove tenant</button>
+          <div class="item-lead">
+            ${avatarHtml(t.fullName)}
+            <div>
+              <div class="item-title">${escapeHtml(t.fullName)} <span class="badge badge-rent">${escapeHtml(t.roomNumber || 'Unassigned')}</span></div>
+              <div class="item-sub">${t.phone ? `<a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : 'No phone'} · Due day: ${formatOrdinal(t.dueDay)}</div>
+              <div class="item-sub">Rent bal: ${fmtZmw(t.rentBalanceNgwee)} · Deposit bal: ${fmtZmw(t.depositBalanceNgwee)} · Held: ${fmtZmw(t.depositHeldNgwee)} · ${t.hasPin ? 'PIN set' : 'No PIN'}</div>
+              <div class="tenant-actions-inline">
+                <button type="button" class="btn-pin-link" data-reset-pin="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">${t.hasPin ? 'Reset PIN' : 'Set PIN'}</button>
+                <button type="button" class="btn-danger-link" data-delete-tenant="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">Remove tenant</button>
+              </div>
             </div>
           </div>
           <div class="item-right">
@@ -768,7 +873,7 @@ function renderTenantSuggestions() {
         <div class="list-item suggestion-item">
           <div class="suggestion-content">
             <div class="item-title">
-              ${escapeHtml(categoryLabels[suggestion.category] || 'Other')}
+              <span class="badge badge-deposit">${escapeHtml(categoryLabels[suggestion.category] || 'Other')}</span>
               <span class="status-pill ${statusClass}">${statusLabel}</span>
             </div>
             <div class="item-sub">${escapeHtml(suggestion.tenantName)}${suggestion.roomNumber ? ` · ${escapeHtml(suggestion.roomNumber)}` : ''} · ${escapeHtml(date)}</div>
@@ -792,35 +897,58 @@ async function loadTenantSuggestions() {
 function renderPayments() {
   const list = $('paymentsList');
   if (state.payments.length === 0) {
-    list.innerHTML = '<p class="muted">No payments logged yet.</p>';
+    list.innerHTML = '<div class="empty-state">No payments logged yet.</div>';
   } else {
-    list.innerHTML = state.payments
-      .map((p) => {
-        const dateStr = p.paidDate || formatLusakaTimestamp(p.paidAt).slice(0, 10);
-        const canReverse =
-          p.status === 'confirmed' &&
-          !p.zraFiscalized &&
-          p.zraFiscalizationStatus !== 'processing';
-        return `
-          <div class="list-item">
-            <div>
-              <div class="item-title">${escapeHtml(p.tenantName)} <span class="badge">${escapeHtml(p.method)}</span> <span class="badge">${escapeHtml(p.category)}</span>${p.zraFiscalized ? ' <span class="badge">ZRA fiscalized</span>' : ''}</div>
-              <div class="item-sub">${escapeHtml(dateStr)} · Receipt: <strong>${escapeHtml(p.receiptNumber)}</strong></div>
-              ${p.reference ? `<div class="item-sub">Ref: ${escapeHtml(p.reference)}</div>` : ''}
-              ${p.notes ? `<div class="item-sub">${escapeHtml(p.notes)}</div>` : ''}
-              ${p.category === 'rent' && p.status === 'confirmed' ? `<div class="item-sub">ZRA reserve: ${fmtZmw(p.taxWithheldNgwee)} · YTD rent: ${fmtZmw(p.ytdRentAfterNgwee)}</div>` : ''}
+    const q = state.paymentsSearch.trim().toLowerCase();
+    const visible = q
+      ? state.payments.filter((p) =>
+          `${p.tenantName || ''} ${p.roomNumber || ''} ${p.receiptNumber || ''} ${p.method || ''} ${p.reference || ''} ${p.category || ''}`
+            .toLowerCase()
+            .includes(q)
+        )
+      : state.payments;
+    if (visible.length === 0) {
+      list.innerHTML = '<div class="empty-state">No payments match your search.</div>';
+    } else {
+      list.innerHTML = visible
+        .map((p) => {
+          const dateStr = p.paidDate || formatLusakaTimestamp(p.paidAt).slice(0, 10);
+          const canReverse =
+            p.status === 'confirmed' &&
+            !p.zraFiscalized &&
+            p.zraFiscalizationStatus !== 'processing';
+          const isReversed = p.status === 'reversed' || p.status === 'failed';
+          return `
+            <div class="list-item">
+              <div class="item-lead">
+                ${avatarHtml(p.tenantName)}
+                <div>
+                  <div class="item-title">
+                    ${escapeHtml(p.tenantName)}
+                    ${methodBadgeHtml(p.method)}
+                    ${categoryBadgeHtml(p.category)}
+                    ${p.zraFiscalized ? '<span class="badge badge-fiscal">ZRA fiscalized</span>' : ''}
+                    ${isReversed ? `<span class="badge badge-void">${escapeHtml(p.status)}</span>` : ''}
+                  </div>
+                  <div class="item-sub">${escapeHtml(dateStr)} · Receipt: <strong>${escapeHtml(p.receiptNumber)}</strong></div>
+                  ${p.reference ? `<div class="item-sub">Ref: ${escapeHtml(p.reference)}</div>` : ''}
+                  ${p.notes ? `<div class="item-sub">${escapeHtml(p.notes)}</div>` : ''}
+                  ${p.category === 'rent' && p.status === 'confirmed' ? `<div class="item-sub">ZRA reserve: ${fmtZmw(p.taxWithheldNgwee)} · YTD rent: ${fmtZmw(p.ytdRentAfterNgwee)}</div>` : ''}
+                </div>
+              </div>
+              <div class="item-right">
+                <div class="${isReversed ? 'amount-due' : 'amount-ok'}">${fmtZmw(p.amountNgwee)}</div>
+                <div class="item-sub">${escapeHtml(p.roomNumber || '')}</div>
+                <div class="item-actions-inline">
+                  <button type="button" class="btn-inline-log" data-open-receipt="${p.id}">Receipt</button>
+                  ${canReverse ? `<button type="button" class="btn-danger-link" data-reverse-payment="${p.id}">Reverse</button>` : ''}
+                </div>
+              </div>
             </div>
-            <div class="item-right">
-              <div class="amount-ok">${fmtZmw(p.amountNgwee)}</div>
-              <div class="item-sub">${escapeHtml(p.roomNumber || '')}</div>
-              <div class="item-sub">${escapeHtml(p.status)}</div>
-              <button type="button" class="btn-inline-log" data-open-receipt="${p.id}">Receipt</button>
-              ${canReverse ? `<button type="button" class="btn-danger-link" data-reverse-payment="${p.id}">Reverse</button>` : ''}
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+          `;
+        })
+        .join('');
+    }
   }
   const more = $('paymentsMoreNote');
   if (more) more.classList.toggle('hidden', !state.hasMorePayments);
@@ -914,8 +1042,9 @@ function renderDashboard() {
   $('dashOutstandingTotal').textContent = fmtZmw(d.outstanding.totalNgwee);
   $('dashOutstandingSub').textContent =
     `Rent ${fmtZmw(d.outstanding.rentNgwee)} · Deposit ${fmtZmw(d.outstanding.depositNgwee)}`;
+  const upcomingCount = d.outstanding.upcomingCount ?? (d.tenants || []).filter((t) => t.status === 'upcoming').length;
   $('dashStatusCounts').textContent =
-    `${d.outstanding.overdueCount} overdue · ${d.outstanding.partialCount} partial · ${d.outstanding.paidCount} paid`;
+    `${d.outstanding.overdueCount} overdue · ${d.outstanding.partialCount} partial${upcomingCount > 0 ? ` · ${upcomingCount} upcoming` : ''} · ${d.outstanding.paidCount} paid`;
   $('dashTaxReserve').textContent = fmtZmw(d.landlordFinanceThisMonth.zraTaxReserveNgwee);
   $('dashNetCash').textContent = fmtZmw(d.landlordFinanceThisMonth.netSpendableCashNgwee);
   $('dashOperatingExpenses').textContent =
@@ -925,28 +1054,30 @@ function renderDashboard() {
 
   const roomsList = $('dashRoomsList');
   if (!d.rooms || d.rooms.length === 0) {
-    roomsList.innerHTML = '<p class="muted">No rooms added yet.</p>';
+    roomsList.innerHTML = '<div class="empty-state">No rooms added yet. Head to <strong>Rooms</strong> to create your first room.</div>';
   } else {
     roomsList.innerHTML = d.rooms
       .map((r) => {
         const roomOwed = r.rentOwedNgwee + r.depositOwedNgwee;
         const selected = state.roomFilterId === r.id ? ' selected' : '';
         const cap = Math.max(1, r.capacity);
-        const dots = Array.from({ length: cap }, (_, idx) =>
+        const pct = Math.min(100, Math.round((r.occupiedCount / cap) * 100));
+        const dots = Array.from({ length: Math.min(cap, 10) }, (_, idx) =>
           `<span class="bed-dot${idx < r.occupiedCount ? ' filled' : ''}"></span>`
         ).join('');
         return `
           <div class="list-item room-row${selected}" data-room-filter="${r.id}" role="button" tabindex="0" aria-pressed="${state.roomFilterId === r.id ? 'true' : 'false'}">
-            <div>
+            <div style="flex: 1; min-width: 0;">
               <div class="item-title">${escapeHtml(r.roomNumber)} ${formatRoomStatusPill(r)}</div>
               <div class="item-sub room-meta">
                 <span class="bed-dots" aria-hidden="true">${dots}</span>
                 <span>${r.occupiedCount}/${r.capacity} beds · ${fmtZmw(r.monthlyRentNgwee)}/mo</span>
               </div>
+              <div class="meter" aria-hidden="true"><div class="meter-fill ${roomOwed > 0 ? 'meter-fill-warn' : 'meter-fill-ok'}" style="width: ${pct}%;"></div></div>
             </div>
             <div class="item-right">
               <div class="${roomOwed > 0 ? 'amount-due' : 'amount-ok'}">${roomOwed > 0 ? fmtZmw(roomOwed) : 'Settled'}</div>
-              <div class="item-sub">${roomOwed > 0 ? 'Owed' : ''}</div>
+              <div class="item-sub">${roomOwed > 0 ? 'Owed' : `${pct}% full`}</div>
             </div>
           </div>
         `;
@@ -957,15 +1088,31 @@ function renderDashboard() {
   const activeRoom = d.rooms.find((r) => r.id === state.roomFilterId);
   $('dashFilterLabel').textContent = activeRoom ? activeRoom.roomNumber : 'All rooms';
 
-  const filtered = (d.tenants || []).filter((t) => {
+  const q = state.dashSearch.trim().toLowerCase();
+  const baseTenants = (d.tenants || []).filter((t) => {
     if (state.roomFilterId !== null && t.roomId !== state.roomFilterId) return false;
-    if (state.statusFilter !== 'all' && t.status !== state.statusFilter) return false;
+    if (q && !`${t.fullName || ''} ${t.roomNumber || ''} ${t.phone || ''}`.toLowerCase().includes(q)) return false;
     return true;
   });
 
+  const counts = { all: baseTenants.length, overdue: 0, partial: 0, upcoming: 0, paid: 0 };
+  baseTenants.forEach((t) => {
+    if (Object.prototype.hasOwnProperty.call(counts, t.status)) counts[t.status] += 1;
+  });
+  document.querySelectorAll('[data-filter-count]').forEach((badge) => {
+    const key = badge.dataset.filterCount;
+    if (Object.prototype.hasOwnProperty.call(counts, key)) {
+      badge.textContent = String(counts[key]);
+    }
+  });
+
+  const filtered = baseTenants.filter((t) =>
+    state.statusFilter === 'all' ? true : t.status === state.statusFilter
+  );
+
   const tenantsList = $('dashTenantsList');
   if (filtered.length === 0) {
-    tenantsList.innerHTML = '<p class="muted">No tenants match this filter.</p>';
+    tenantsList.innerHTML = '<div class="empty-state">No tenants match this filter.</div>';
   } else {
     tenantsList.innerHTML = filtered
       .map((t) => {
@@ -976,14 +1123,17 @@ function renderDashboard() {
             : '';
         return `
           <div class="list-item">
-            <div>
-              <div class="item-title">${escapeHtml(t.fullName)} <span class="badge">${escapeHtml(t.roomNumber || 'No room')}</span></div>
-              <div class="item-sub">${formatTenantStatusPill(t)} ${t.phone ? `· <a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : ''}</div>
-              <div class="item-sub">Rent owed: ${fmtZmw(Math.max(0, t.rentBalanceNgwee))}${depositNote}</div>
+            <div class="item-lead">
+              ${avatarHtml(t.fullName)}
+              <div>
+                <div class="item-title">${escapeHtml(t.fullName)} <span class="badge badge-rent">${escapeHtml(t.roomNumber || 'No room')}</span></div>
+                <div class="item-sub">${formatTenantStatusPill(t)} ${t.phone ? `· <a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : ''}</div>
+                <div class="item-sub">Rent owed: ${fmtZmw(Math.max(0, t.rentBalanceNgwee))}${depositNote}</div>
+              </div>
             </div>
             <div class="item-right">
               <div class="${totalOwed > 0 ? 'amount-due' : 'amount-ok'}">${totalOwed > 0 ? fmtZmw(totalOwed) : 'Settled'}</div>
-              <button type="button" class="btn-inline-log" data-quick-log="${t.id}">Log</button>
+              <button type="button" class="btn-inline-log" data-quick-log="${t.id}">Log pay</button>
             </div>
           </div>
         `;
@@ -1797,6 +1947,71 @@ $('refreshSmsBtn').addEventListener('click', async () => {
     showNotice(err.message, 'error');
   }
 });
+
+if ($('quickPayTopBtn')) {
+  $('quickPayTopBtn').addEventListener('click', () => {
+    switchTab('payTab');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    $('payTenant').focus();
+  });
+}
+
+if ($('quickRefreshTopBtn')) {
+  $('quickRefreshTopBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.classList.add('is-spinning');
+    try {
+      await loadAll();
+      showNotice('All data refreshed');
+    } catch (err) {
+      showNotice(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('is-spinning');
+    }
+  });
+}
+
+if ($('dashTenantSearch')) {
+  $('dashTenantSearch').addEventListener('input', (e) => {
+    state.dashSearch = e.target.value;
+    renderDashboard();
+  });
+}
+
+if ($('tenantsTabSearch')) {
+  $('tenantsTabSearch').addEventListener('input', (e) => {
+    state.tenantsSearch = e.target.value;
+    renderTenants();
+  });
+}
+
+if ($('paymentsSearch')) {
+  $('paymentsSearch').addEventListener('input', (e) => {
+    state.paymentsSearch = e.target.value;
+    renderPayments();
+  });
+}
+
+window.addEventListener('resize', () => updateTabIndicator());
+
+if ($('mainTabs')) {
+  $('mainTabs').addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const tabs = [...$('mainTabs').querySelectorAll('.tab')];
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    const nextIdx = e.key === 'ArrowRight'
+      ? (idx + 1) % tabs.length
+      : (idx - 1 + tabs.length) % tabs.length;
+    const nextTab = tabs[nextIdx];
+    nextTab.focus();
+    switchTab(nextTab.dataset.tab);
+  });
+}
 
 // Boot
 (async function init() {

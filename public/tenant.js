@@ -34,11 +34,30 @@ function paymentStatusLabel(status) {
   return 'Unknown';
 }
 
+function methodBadgeHtml(m) {
+  const key = String(m || '').toLowerCase();
+  if (key === 'mtn') return '<span class="badge badge-mtn">MTN MoMo</span>';
+  if (key === 'airtel') return '<span class="badge badge-airtel">Airtel Money</span>';
+  if (key === 'cash') return '<span class="badge badge-cash">Cash</span>';
+  return `<span class="badge">${escapeHtml(methodLabel(m))}</span>`;
+}
+
 function showNotice(text, type = 'ok') {
   const el = $('tenantNotice');
-  el.textContent = text;
-  el.className = `msg ${type}`;
+  const icon = type === 'error' ? '!' : type === 'warning' ? '!' : '✓';
+  el.innerHTML = `<span class="badge" style="background: rgba(255,255,255,0.2); border: none; color: inherit; min-width: 22px; justify-content: center;" aria-hidden="true">${icon}</span><span class="toast-text">${escapeHtml(text)}</span><button type="button" class="toast-close" aria-label="Dismiss notification">&times;</button>`;
+  el.className = `msg toast-msg ${type}`;
   el.classList.remove('hidden');
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  el.style.animation = '';
+  const closeBtn = el.querySelector('.toast-close');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => {
+      clearTimeout(noticeTimeout);
+      el.classList.add('hidden');
+    });
+  }
   clearTimeout(noticeTimeout);
   noticeTimeout = setTimeout(() => el.classList.add('hidden'), 5000);
 }
@@ -122,6 +141,14 @@ async function loadTenantData() {
     ? `Oldest unpaid due: ${t.oldestUnpaidDueDate}`
     : 'All rent charges settled';
 
+  const rentMeter = $('tRentMeter');
+  if (rentMeter) {
+    const monthly = Math.max(1, Number(t.monthlyRentNgwee || 0));
+    const paidPct = rentOwed <= 0 ? 100 : Math.max(6, Math.min(95, Math.round(((monthly - Math.min(rentOwed, monthly)) / monthly) * 100)));
+    rentMeter.style.width = `${paidPct}%`;
+    rentMeter.className = `meter-fill ${rentOwed > 0 ? 'meter-fill-warn' : 'meter-fill-ok'}`;
+  }
+
   const depOwed = Math.max(0, t.depositBalanceNgwee);
   $('tDepositOwed').textContent = depOwed > 0 ? fmtZmw(depOwed) : 'Settled';
   $('tDepositOwed').className = `summary-value ${depOwed > 0 ? 'amount-due' : 'amount-ok'}`;
@@ -129,27 +156,30 @@ async function loadTenantData() {
 
   const list = $('tPaymentsList');
   if (!data.payments || data.payments.length === 0) {
-    list.innerHTML = '<p class="muted">No payments recorded yet.</p>';
+    list.innerHTML = '<div class="empty-state">No payments recorded yet.</div>';
     return;
   }
 
   list.innerHTML = data.payments
     .map((p) => {
       const confirmed = p.status === 'confirmed';
+      const isVoid = p.status === 'reversed' || p.status === 'failed';
       return `
       <div class="list-item">
         <div>
           <div class="item-title">
             ${p.category === 'deposit' ? 'Security Deposit' : 'Monthly Rent'}
-            <span class="badge">${escapeHtml(p.method)}</span>
-            ${p.zraFiscalized ? '<span class="badge">ZRA fiscalized</span>' : ''}
+            ${methodBadgeHtml(p.method)}
+            <span class="badge ${p.category === 'deposit' ? 'badge-deposit' : 'badge-rent'}">${p.category === 'deposit' ? 'Deposit' : 'Rent'}</span>
+            ${p.zraFiscalized ? '<span class="badge badge-fiscal">ZRA fiscalized</span>' : ''}
+            ${isVoid ? `<span class="badge badge-void">${escapeHtml(paymentStatusLabel(p.status))}</span>` : ''}
           </div>
           <div class="item-sub">${escapeHtml(p.paidDate)} · ${confirmed ? 'Receipt' : 'Record'}: <strong>${escapeHtml(p.receiptNumber)}</strong></div>
           <div class="item-sub">Status: ${escapeHtml(paymentStatusLabel(p.status))}</div>
           ${p.reference ? `<div class="item-sub">Ref: ${escapeHtml(p.reference)}</div>` : ''}
         </div>
         <div class="item-right">
-          <div class="${confirmed ? 'amount-ok' : 'muted'}">${fmtZmw(p.amountNgwee)}</div>
+          <div class="${confirmed ? 'amount-ok' : isVoid ? 'amount-due' : 'muted'}">${fmtZmw(p.amountNgwee)}</div>
           ${confirmed
             ? `<button type="button" class="btn-inline-log" data-tenant-receipt="${p.id}">Receipt</button>`
             : ''}
@@ -283,11 +313,26 @@ $('tRefreshBtn').addEventListener('click', async () => {
   }
 });
 
+function updateSuggestionCounter() {
+  const input = $('tenantSuggestionMessage');
+  const chars = $('tenantSuggestionChars');
+  const wrap = $('tenantSuggestionCounter');
+  if (!input || !chars) return;
+  const len = input.value.length;
+  chars.textContent = `${len} / 1000`;
+  if (wrap) wrap.classList.toggle('is-near', len >= 850);
+}
+
+if ($('tenantSuggestionMessage')) {
+  $('tenantSuggestionMessage').addEventListener('input', updateSuggestionCounter);
+}
+
 $('tenantSuggestionForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = e.currentTarget;
   const submitButton = form.querySelector('button[type="submit"]');
   submitButton.disabled = true;
+  submitButton.classList.add('is-loading');
   try {
     await api('/api/tenant/me/suggestions', {
       method: 'POST',
@@ -297,11 +342,13 @@ $('tenantSuggestionForm').addEventListener('submit', async (e) => {
       }),
     });
     form.reset();
+    updateSuggestionCounter();
     showNotice('Thank you. Your suggestion was sent to management.');
   } catch (err) {
     showNotice(err.message, 'error');
   } finally {
     submitButton.disabled = false;
+    submitButton.classList.remove('is-loading');
   }
 });
 
