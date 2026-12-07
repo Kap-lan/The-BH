@@ -3,19 +3,26 @@ const state = {
   managedRooms: [],
   tenants: [],
   payments: [],
+  hasMorePayments: false,
   expenses: [],
+  hasMoreExpenses: false,
   invoices: [],
+  hasMoreInvoices: false,
   deposits: [],
   suggestions: [],
   zraProfile: null,
   zraReturn: null,
+  zraReminders: [],
   dashboard: null,
   statusFilter: 'all',
   roomFilterId: null,
   activeReceipt: null,
   smsTemplates: [],
   smsLogs: [],
+  hasMoreSmsLogs: false,
   smsMode: 'mock',
+  paymentIdempotencyKey: null,
+  lastFocusedBeforeModal: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -26,23 +33,127 @@ function fmtZmw(ngwee) {
   return `K${Number(zmw).toLocaleString('en-ZM', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function todayIso() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+function formatOrdinal(day) {
+  const n = Number(day);
+  if (!Number.isFinite(n)) return String(day);
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  if (n % 10 === 1) return `${n}st`;
+  if (n % 10 === 2) return `${n}nd`;
+  if (n % 10 === 3) return `${n}rd`;
+  return `${n}th`;
 }
 
-function lusakaYearMonth() {
-  const parts = new Intl.DateTimeFormat('en-ZM', {
+function newIdempotencyKey() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return `pay-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function withButtonLock(button, fn) {
+  if (!button) return fn();
+  if (button.disabled) return undefined;
+  button.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function showPinDialog(title, tenantName, pin) {
+  state.lastFocusedBeforeModal = document.activeElement;
+  $('pinModalTitle').textContent = title;
+  $('pinModalBody').textContent = `Share this 6-digit Tenant Portal PIN with ${tenantName} along with their phone number. Keep a note of it before closing.`;
+  $('pinModalCode').textContent = pin;
+  $('pinModal').classList.remove('hidden');
+  $('pinCopyBtn').focus();
+}
+
+function closePinDialog() {
+  $('pinModal').classList.add('hidden');
+  $('pinModalCode').textContent = '';
+  if (state.lastFocusedBeforeModal && typeof state.lastFocusedBeforeModal.focus === 'function') {
+    state.lastFocusedBeforeModal.focus();
+  }
+  state.lastFocusedBeforeModal = null;
+}
+
+function closeReceiptModal() {
+  $('receiptModal').classList.add('hidden');
+  if (state.lastFocusedBeforeModal && typeof state.lastFocusedBeforeModal.focus === 'function') {
+    state.lastFocusedBeforeModal.focus();
+  }
+  state.lastFocusedBeforeModal = null;
+}
+
+function todayIso() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Africa/Lusaka',
     year: 'numeric',
     month: '2-digit',
+    day: '2-digit',
   }).formatToParts(new Date());
-  const year = parts.find((part) => part.type === 'year')?.value;
-  const month = parts.find((part) => part.type === 'month')?.value;
-  return year && month ? `${year}-${month}` : todayIso().slice(0, 7);
+  const y = parts.find((p) => p.type === 'year')?.value;
+  const m = parts.find((p) => p.type === 'month')?.value;
+  const d = parts.find((p) => p.type === 'day')?.value;
+  if (y && m && d) return `${y}-${m}-${d}`;
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function formatLusakaTimestamp(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lusaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date).replace(',', '');
+}
+
+function lusakaYearMonth() {
+  return todayIso().slice(0, 7);
+}
+
+function renderZraReminders() {
+  const list = $('zraRemindersList');
+  if (!list) return;
+  if (!state.zraReminders || state.zraReminders.length === 0) {
+    list.innerHTML = '<p class="muted">No ZRA filing reminders have been attempted yet.</p>';
+    return;
+  }
+  list.innerHTML = state.zraReminders
+    .map((r) => {
+      const statusCls =
+        r.status === 'sent'
+          ? 'status-paid'
+          : r.status === 'failed'
+            ? 'status-overdue'
+            : 'status-upcoming';
+      return `
+        <div class="list-item">
+          <div>
+            <div class="item-title">
+              ${escapeHtml(r.returnMonth)} · ${formatOrdinal(r.reminderDay)} reminder
+              <span class="status-pill ${statusCls}">${escapeHtml(r.status)}</span>
+            </div>
+            <div class="item-sub">${escapeHtml(r.message)}</div>
+            ${r.errorText ? `<div class="item-sub" style="color: var(--danger);">${escapeHtml(r.errorText)}</div>` : ''}
+          </div>
+          <div class="item-right">
+            <div class="item-sub">${escapeHtml(formatLusakaTimestamp(r.sentAt || r.createdAt))}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
 }
 
 function renderInvoices() {
@@ -54,6 +165,12 @@ function renderInvoices() {
       .map((invoice) => {
         const lines = Array.isArray(invoice.lines) ? invoice.lines : [];
         const creditNotes = Array.isArray(invoice.credit_notes) ? invoice.credit_notes : [];
+        const canFiscalizeInvoice =
+          state.zraProfile?.fiscalizationEnabled &&
+          invoice.status !== 'DRAFT' &&
+          invoice.status !== 'VOIDED_BY_CREDIT_NOTE' &&
+          !invoice.zra_fiscalized &&
+          invoice.zra_fiscalization_status !== 'processing';
         return `
           <div class="list-item">
             <div>
@@ -64,28 +181,34 @@ function renderInvoices() {
               ${invoice.zra_fiscalized ? `<div class="item-sub">Fiscalized · ${escapeHtml(invoice.fiscal_invoice_number || '')}</div>` : ''}
               ${creditNotes.map((note) => `
                 <div class="item-sub">Credit ${escapeHtml(note.number || 'draft')} · ${fmtZmw(Number(note.amountNgwee) + Number(note.vatAmountNgwee))} · ${escapeHtml(note.reason)}
-                  ${note.status === 'DRAFT' ? `<button type="button" class="btn-small" data-issue-credit-note="${note.id}">Issue credit note</button>` : ''}
+                  ${note.status === 'DRAFT' ? `<button type="button" class="btn-small" data-issue-credit-note="${note.id}">Issue credit note</button> <button type="button" class="btn-danger-link" data-delete-credit-note="${note.id}">Delete draft</button>` : ''}
                 </div>
               `).join('')}
             </div>
             <div class="item-right">
               <div class="amount-ok">${fmtZmw(invoice.total_ngwee)}</div>
-              ${invoice.status === 'DRAFT' ? `<button type="button" class="btn-small" data-issue-invoice="${invoice.id}">Issue invoice</button>` : ''}
-              ${state.zraProfile?.fiscalizationEnabled && invoice.status !== 'DRAFT' && !invoice.zra_fiscalized ? `<button type="button" class="btn-small" data-fiscalize-invoice="${invoice.id}">Fiscalize</button>` : ''}
+              <div class="item-actions-inline">
+                ${invoice.status === 'DRAFT' ? `<button type="button" class="btn-small" data-issue-invoice="${invoice.id}">Issue invoice</button><button type="button" class="btn-danger-link" data-delete-invoice="${invoice.id}">Delete draft</button>` : ''}
+                ${canFiscalizeInvoice ? `<button type="button" class="btn-small" data-fiscalize-invoice="${invoice.id}">Fiscalize</button>` : ''}
+              </div>
             </div>
           </div>
         `;
       })
       .join('');
   }
+  const invMore = $('invoicesMoreNote');
+  if (invMore) invMore.classList.toggle('hidden', !state.hasMoreInvoices);
 
   const creditSelect = $('creditInvoice');
   const eligibleInvoices = state.invoices.filter((invoice) =>
-    invoice.status !== 'DRAFT' && invoice.status !== 'VOIDED_BY_CREDIT_NOTE'
+    invoice.status !== 'DRAFT' &&
+    invoice.status !== 'VOIDED_BY_CREDIT_NOTE' &&
+    !invoice.zra_fiscalized
   );
   creditSelect.innerHTML = eligibleInvoices.length
     ? eligibleInvoices.map((invoice) => `<option value="${invoice.id}">${escapeHtml(invoice.invoice_number)} · ${escapeHtml(invoice.tenantName)}</option>`).join('')
-    : '<option value="">No issued invoices available</option>';
+    : '<option value="">No eligible issued invoices available</option>';
 }
 
 function renderFinanceTenantSelects() {
@@ -207,19 +330,31 @@ async function loadZraReturn() {
 }
 
 async function loadAll() {
-  const dashMonth = $('dashMonth').value || todayIso().slice(0, 7);
+  const dashMonth = $('dashMonth').value || lusakaYearMonth();
   const zraMonth = $('zraMonth').value || lusakaYearMonth();
-  const [dashResult, roomsResult, tenantsResult, paymentsResult, managedRoomsResult, expensesResult, invoicesResult, depositsResult, zraProfileResult, zraReturnResult, suggestionsResult] = await Promise.allSettled([
+  const [
+    dashResult,
+    managedRoomsResult,
+    tenantsResult,
+    paymentsResult,
+    expensesResult,
+    invoicesResult,
+    depositsResult,
+    zraProfileResult,
+    zraReturnResult,
+    zraRemindersResult,
+    suggestionsResult,
+  ] = await Promise.allSettled([
     api(`/api/dashboard?month=${encodeURIComponent(dashMonth)}`),
-    api('/api/rooms'),
+    api('/api/rooms?includeInactive=true'),
     api('/api/tenants'),
     api('/api/payments'),
-    api('/api/rooms?includeInactive=true'),
     api('/api/expenses'),
     api('/api/invoices'),
     api('/api/deposits'),
     api('/api/zra/profile'),
     api(`/api/zra/returns?month=${encodeURIComponent(zraMonth)}`),
+    api('/api/zra/reminders'),
     api('/api/suggestions'),
   ]);
 
@@ -242,6 +377,17 @@ async function loadAll() {
     errors.push(`ZRA return: ${errorMessage(zraReturnResult)}`);
   }
 
+  if (zraRemindersResult.status === 'fulfilled') {
+    state.zraReminders = zraRemindersResult.value.reminders || [];
+    renderZraReminders();
+  } else {
+    state.zraReminders = [];
+    if ($('zraRemindersList')) {
+      $('zraRemindersList').innerHTML = `<p class="muted">ZRA reminders unavailable: ${escapeHtml(errorMessage(zraRemindersResult))}</p>`;
+    }
+    errors.push(`ZRA reminders: ${errorMessage(zraRemindersResult)}`);
+  }
+
   if (dashResult.status === 'fulfilled') {
     state.dashboard = dashResult.value;
     renderDashboard();
@@ -252,23 +398,18 @@ async function loadAll() {
     errors.push(`Dashboard: ${errorMessage(dashResult)}`);
   }
 
-  if (roomsResult.status === 'fulfilled') {
-    state.rooms = roomsResult.value.rooms || [];
-    renderRooms();
-  } else {
-    state.rooms = [];
-    $('roomsList').innerHTML = `<p class="muted">Rooms unavailable: ${escapeHtml(errorMessage(roomsResult))}</p>`;
-    $('tenantRoom').innerHTML = '<option value="">Rooms could not be loaded</option>';
-    errors.push(`Rooms: ${errorMessage(roomsResult)}`);
-  }
-
   if (managedRoomsResult.status === 'fulfilled') {
     state.managedRooms = managedRoomsResult.value.rooms || [];
+    state.rooms = state.managedRooms.filter((r) => r.is_active !== false);
+    renderRooms();
     renderManagedRooms();
   } else {
     state.managedRooms = [];
+    state.rooms = [];
+    $('roomsList').innerHTML = `<p class="muted">Rooms unavailable: ${escapeHtml(errorMessage(managedRoomsResult))}</p>`;
+    $('tenantRoom').innerHTML = '<option value="">Rooms could not be loaded</option>';
     $('managedRoomsList').innerHTML = `<p class="muted">Room management unavailable: ${escapeHtml(errorMessage(managedRoomsResult))}</p>`;
-    errors.push(`Room management: ${errorMessage(managedRoomsResult)}`);
+    errors.push(`Rooms: ${errorMessage(managedRoomsResult)}`);
   }
 
   if (tenantsResult.status === 'fulfilled') {
@@ -286,27 +427,33 @@ async function loadAll() {
 
   if (paymentsResult.status === 'fulfilled') {
     state.payments = paymentsResult.value.payments || [];
+    state.hasMorePayments = Boolean(paymentsResult.value.hasMore);
     renderPayments();
   } else {
     state.payments = [];
+    state.hasMorePayments = false;
     $('paymentsList').innerHTML = `<p class="muted">Payments unavailable: ${escapeHtml(errorMessage(paymentsResult))}</p>`;
     errors.push(`Payments: ${errorMessage(paymentsResult)}`);
   }
 
   if (expensesResult.status === 'fulfilled') {
     state.expenses = expensesResult.value.expenses || [];
+    state.hasMoreExpenses = Boolean(expensesResult.value.hasMore);
     renderExpenses();
   } else {
     state.expenses = [];
+    state.hasMoreExpenses = false;
     $('expensesList').innerHTML = `<p class="muted">Expenses unavailable: ${escapeHtml(errorMessage(expensesResult))}</p>`;
     errors.push(`Expenses: ${errorMessage(expensesResult)}`);
   }
 
   if (invoicesResult.status === 'fulfilled') {
     state.invoices = invoicesResult.value.invoices || [];
+    state.hasMoreInvoices = Boolean(invoicesResult.value.hasMore);
     renderInvoices();
   } else {
     state.invoices = [];
+    state.hasMoreInvoices = false;
     $('invoicesList').innerHTML = `<p class="muted">Invoices unavailable: ${escapeHtml(errorMessage(invoicesResult))}</p>`;
     errors.push(`Invoices: ${errorMessage(invoicesResult)}`);
   }
@@ -329,7 +476,11 @@ async function loadAll() {
     errors.push(`Suggestions: ${errorMessage(suggestionsResult)}`);
   }
 
-  await loadSmsData();
+  try {
+    await loadSmsData();
+  } catch (err) {
+    errors.push(`SMS: ${err instanceof Error ? err.message : String(err)}`);
+  }
   if (errors.length > 0) {
     throw new Error(errors.join(' · '));
   }
@@ -353,9 +504,11 @@ async function loadSmsData() {
     state.smsTemplates = tplRes.templates || [];
     state.smsMode = tplRes.mode || 'mock';
     state.smsLogs = logRes.logs || [];
+    state.hasMoreSmsLogs = Boolean(logRes.hasMore);
     renderSmsSection();
   } catch (err) {
-    $('smsTemplatesList').innerHTML = `<p class="muted">SMS not initialized yet (${escapeHtml(err.message)}). Run <code>npm run seed</code> to create SMS tables.</p>`;
+    $('smsTemplatesList').innerHTML = `<p class="muted">SMS unavailable (${escapeHtml(err.message)}). If this is a new database, run <code>npm run migrate</code> to apply the schema.</p>`;
+    throw err;
   }
 }
 
@@ -572,8 +725,8 @@ function renderTenants() {
         <div class="list-item">
           <div>
             <div class="item-title">${escapeHtml(t.fullName)} <span class="badge">${escapeHtml(t.roomNumber || 'Unassigned')}</span></div>
-            <div class="item-sub">${t.phone ? `<a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : 'No phone'} · Due day: ${t.dueDay}th</div>
-            <div class="item-sub">Rent bal: ${fmtZmw(t.rentBalanceNgwee)} · Deposit bal: ${fmtZmw(t.depositBalanceNgwee)} · ${t.hasPin ? 'PIN set' : 'No PIN'}</div>
+            <div class="item-sub">${t.phone ? `<a href="tel:${escapeHtml(t.phone)}">${escapeHtml(t.phone)}</a>` : 'No phone'} · Due day: ${formatOrdinal(t.dueDay)}</div>
+            <div class="item-sub">Rent bal: ${fmtZmw(t.rentBalanceNgwee)} · Deposit bal: ${fmtZmw(t.depositBalanceNgwee)} · Held: ${fmtZmw(t.depositHeldNgwee)} · ${t.hasPin ? 'PIN set' : 'No PIN'}</div>
             <div class="tenant-actions-inline">
               <button type="button" class="btn-pin-link" data-reset-pin="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">${t.hasPin ? 'Reset PIN' : 'Set PIN'}</button>
               <button type="button" class="btn-danger-link" data-delete-tenant="${t.id}" data-tenant-name="${escapeHtml(t.fullName)}">Remove tenant</button>
@@ -640,50 +793,58 @@ function renderPayments() {
   const list = $('paymentsList');
   if (state.payments.length === 0) {
     list.innerHTML = '<p class="muted">No payments logged yet.</p>';
-    return;
+  } else {
+    list.innerHTML = state.payments
+      .map((p) => {
+        const dateStr = p.paidDate || formatLusakaTimestamp(p.paidAt).slice(0, 10);
+        const canReverse =
+          p.status === 'confirmed' &&
+          !p.zraFiscalized &&
+          p.zraFiscalizationStatus !== 'processing';
+        return `
+          <div class="list-item">
+            <div>
+              <div class="item-title">${escapeHtml(p.tenantName)} <span class="badge">${escapeHtml(p.method)}</span> <span class="badge">${escapeHtml(p.category)}</span>${p.zraFiscalized ? ' <span class="badge">ZRA fiscalized</span>' : ''}</div>
+              <div class="item-sub">${escapeHtml(dateStr)} · Receipt: <strong>${escapeHtml(p.receiptNumber)}</strong></div>
+              ${p.reference ? `<div class="item-sub">Ref: ${escapeHtml(p.reference)}</div>` : ''}
+              ${p.notes ? `<div class="item-sub">${escapeHtml(p.notes)}</div>` : ''}
+              ${p.category === 'rent' && p.status === 'confirmed' ? `<div class="item-sub">ZRA reserve: ${fmtZmw(p.taxWithheldNgwee)} · YTD rent: ${fmtZmw(p.ytdRentAfterNgwee)}</div>` : ''}
+            </div>
+            <div class="item-right">
+              <div class="amount-ok">${fmtZmw(p.amountNgwee)}</div>
+              <div class="item-sub">${escapeHtml(p.roomNumber || '')}</div>
+              <div class="item-sub">${escapeHtml(p.status)}</div>
+              <button type="button" class="btn-inline-log" data-open-receipt="${p.id}">Receipt</button>
+              ${canReverse ? `<button type="button" class="btn-danger-link" data-reverse-payment="${p.id}">Reverse</button>` : ''}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
   }
-  list.innerHTML = state.payments
-    .map((p) => {
-      const dateStr = (p.paidAt || '').slice(0, 10);
-      return `
-        <div class="list-item">
-          <div>
-            <div class="item-title">${escapeHtml(p.tenantName)} <span class="badge">${escapeHtml(p.method)}</span> <span class="badge">${escapeHtml(p.category)}</span></div>
-            <div class="item-sub">${dateStr} · Receipt: <strong>${escapeHtml(p.receiptNumber)}</strong></div>
-            ${p.reference ? `<div class="item-sub">Ref: ${escapeHtml(p.reference)}</div>` : ''}
-            ${p.notes ? `<div class="item-sub">${escapeHtml(p.notes)}</div>` : ''}
-            ${p.category === 'rent' && p.status === 'confirmed' ? `<div class="item-sub">ZRA reserve: ${fmtZmw(p.taxWithheldNgwee)} · YTD rent: ${fmtZmw(p.ytdRentAfterNgwee)}</div>` : ''}
-          </div>
-          <div class="item-right">
-            <div class="amount-ok">${fmtZmw(p.amountNgwee)}</div>
-            <div class="item-sub">${escapeHtml(p.roomNumber || '')}</div>
-            <div class="item-sub">${escapeHtml(p.status)}</div>
-            <button type="button" class="btn-inline-log" data-open-receipt="${p.id}">Receipt</button>
-            ${p.status === 'confirmed' ? `<button type="button" class="btn-danger-link" data-reverse-payment="${p.id}">Reverse</button>` : ''}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  const more = $('paymentsMoreNote');
+  if (more) more.classList.toggle('hidden', !state.hasMorePayments);
 }
 
 function renderExpenses() {
   const list = $('expensesList');
   if (state.expenses.length === 0) {
     list.innerHTML = '<p class="muted">No expenses recorded yet.</p>';
-    return;
-  }
-  list.innerHTML = state.expenses
-    .map((expense) => `
-      <div class="list-item">
-        <div>
-          <div class="item-title">${escapeHtml(expense.category)}</div>
-          <div class="item-sub">${escapeHtml(expense.expense_date)}${expense.notes ? ` · ${escapeHtml(expense.notes)}` : ''}</div>
+  } else {
+    list.innerHTML = state.expenses
+      .map((expense) => `
+        <div class="list-item">
+          <div>
+            <div class="item-title">${escapeHtml(expense.category)}</div>
+            <div class="item-sub">${escapeHtml(expense.expense_date)}${expense.notes ? ` · ${escapeHtml(expense.notes)}` : ''}</div>
+          </div>
+          <div class="item-right"><div class="amount-due">${fmtZmw(expense.amount_ngwee)}</div></div>
         </div>
-        <div class="item-right"><div class="amount-due">${fmtZmw(expense.amount_ngwee)}</div></div>
-      </div>
-    `)
-    .join('');
+      `)
+      .join('');
+  }
+  const more = $('expensesMoreNote');
+  if (more) more.classList.toggle('hidden', !state.hasMoreExpenses);
 }
 
 function renderDepositLedgers() {
@@ -714,10 +875,17 @@ function formatTenantStatusPill(t) {
     return `<span class="status-pill status-overdue">${label}</span>`;
   }
   if (t.status === 'partial') {
-    const label = t.daysOverdue > 0 ? `Partial · ${t.daysOverdue}d overdue` : 'Partial';
+    const label = t.daysOverdue > 0
+      ? `Partial · ${t.daysOverdue}d overdue`
+      : t.dueToday
+        ? 'Partial · Due today'
+        : 'Partial';
     return `<span class="status-pill status-partial">${label}</span>`;
   }
   if (t.status === 'upcoming') {
+    if (t.dueToday) {
+      return '<span class="status-pill status-partial">Due today</span>';
+    }
     const label = t.oldestUnpaidDueDate ? `Due ${t.oldestUnpaidDueDate}` : 'Upcoming';
     return `<span class="status-pill status-upcoming">${escapeHtml(label)}</span>`;
   }
@@ -768,7 +936,7 @@ function renderDashboard() {
           `<span class="bed-dot${idx < r.occupiedCount ? ' filled' : ''}"></span>`
         ).join('');
         return `
-          <div class="list-item room-row${selected}" data-room-filter="${r.id}">
+          <div class="list-item room-row${selected}" data-room-filter="${r.id}" role="button" tabindex="0" aria-pressed="${state.roomFilterId === r.id ? 'true' : 'false'}">
             <div>
               <div class="item-title">${escapeHtml(r.roomNumber)} ${formatRoomStatusPill(r)}</div>
               <div class="item-sub room-meta">
@@ -864,14 +1032,7 @@ $('zraProfileForm').addEventListener('submit', async (e) => {
         fiscalizationMode: $('zraFiscalizationMode').value,
       }),
     });
-    const profile = result.profile;
-    renderZraProfile({
-      legalName: profile.legal_name,
-      pacraRegNo: profile.pacra_reg_no,
-      tpin: profile.tpin,
-      fiscalizationEnabled: profile.zra_fiscalization_enabled,
-      fiscalizationMode: profile.zra_smart_invoice_mode,
-    });
+    renderZraProfile(result.profile);
     try {
       await loadZraReturn();
       showNotice('ZRA landlord profile saved');
@@ -882,6 +1043,32 @@ $('zraProfileForm').addEventListener('submit', async (e) => {
     showNotice(err.message, 'error');
   }
 });
+
+if ($('zraRunReminderBtn')) {
+  $('zraRunReminderBtn').addEventListener('click', async (e) => {
+    await withButtonLock(e.currentTarget, async () => {
+      try {
+        const res = await api('/api/zra/reminders/run', { method: 'POST' });
+        const listRes = await api('/api/zra/reminders');
+        state.zraReminders = listRes.reminders || [];
+        renderZraReminders();
+        const r = res.result;
+        if (r.skipped) {
+          const msg = r.reason === 'not_a_reminder_day'
+            ? `Today (${r.today}) is not a scheduled ZRA reminder day (1st, 10th, or 13th).`
+            : `ZRA reminder for ${r.returnMonth} has already been sent or is in progress.`;
+          showNotice(msg);
+        } else if (r.status === 'failed') {
+          showNotice(`ZRA reminder failed: ${r.errorText || 'unknown error'}`, 'error');
+        } else {
+          showNotice(`ZRA reminder for ${r.returnMonth} logged (${r.status}).`);
+        }
+      } catch (err) {
+        showNotice(err.message, 'error');
+      }
+    });
+  });
+}
 
 $('clearRoomFilterBtn').addEventListener('click', () => {
   state.roomFilterId = null;
@@ -901,6 +1088,16 @@ document.querySelectorAll('.filter-btn').forEach((btn) => {
 $('dashRoomsList').addEventListener('click', (e) => {
   const row = e.target.closest('[data-room-filter]');
   if (!row) return;
+  const roomId = Number(row.dataset.roomFilter);
+  state.roomFilterId = state.roomFilterId === roomId ? null : roomId;
+  renderDashboard();
+});
+
+$('dashRoomsList').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target.closest('[data-room-filter]');
+  if (!row) return;
+  e.preventDefault();
   const roomId = Number(row.dataset.roomFilter);
   state.roomFilterId = state.roomFilterId === roomId ? null : roomId;
   renderDashboard();
@@ -958,50 +1155,65 @@ $('payMethod').addEventListener('change', () => {
   $('refHint').textContent = method === 'cash' ? '(optional for cash)' : '(required for MoMo)';
 });
 
+['payTenant', 'payCategory', 'payAmount', 'payMethod', 'payDate', 'payReference', 'payNotes'].forEach((id) => {
+  const el = $(id);
+  if (el) {
+    el.addEventListener('input', () => { state.paymentIdempotencyKey = null; });
+    el.addEventListener('change', () => { state.paymentIdempotencyKey = null; });
+  }
+});
+
 $('paymentForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const submitButton = $('paymentForm').querySelector('[type="submit"]');
-  if (submitButton.disabled) return;
-  submitButton.disabled = true;
-  try {
-    const res = await api('/api/payments', {
-      method: 'POST',
-      body: JSON.stringify({
-        tenantId: $('payTenant').value,
-        category: $('payCategory').value,
-        amountZmw: Number($('payAmount').value),
-        method: $('payMethod').value,
-        paidAt: $('payDate').value,
-        reference: $('payReference').value,
-        notes: $('payNotes').value,
-      }),
-    });
-    $('payAmount').value = '';
-    $('payReference').value = '';
-    $('payNotes').value = '';
-    const banner = $('lastReceiptBanner');
-    banner.innerHTML = `
-      <span>Saved <strong>${escapeHtml(res.payment.receipt_number)}</strong></span>
-      <button type="button" class="btn-small" data-open-receipt="${res.payment.id}">View / Send Receipt</button>
-    `;
-    banner.classList.remove('hidden');
-    const reserveMessage = res.payment.category === 'rent'
-      ? ` ZRA reserve ${fmtZmw(res.payment.taxWithheldNgwee)}.`
-      : '';
-    try {
-      await loadAll();
-      showNotice(`Payment saved. Receipt ${res.payment.receipt_number}.${reserveMessage}`);
-    } catch (err) {
-      showNotice(
-        `Payment saved. Receipt ${res.payment.receipt_number}.${reserveMessage} Could not refresh the dashboard: ${err.message}`,
-        'error'
-      );
+  await withButtonLock(submitButton, async () => {
+    if (!state.paymentIdempotencyKey) {
+      state.paymentIdempotencyKey = newIdempotencyKey();
     }
-  } catch (err) {
-    showNotice(err.message, 'error');
-  } finally {
-    submitButton.disabled = false;
-  }
+    try {
+      const res = await api('/api/payments', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': state.paymentIdempotencyKey },
+        body: JSON.stringify({
+          tenantId: $('payTenant').value,
+          category: $('payCategory').value,
+          amountZmw: Number($('payAmount').value),
+          method: $('payMethod').value,
+          paidAt: $('payDate').value,
+          reference: $('payReference').value,
+          notes: $('payNotes').value,
+        }),
+      });
+      state.paymentIdempotencyKey = null;
+      $('payAmount').value = '';
+      $('payReference').value = '';
+      $('payNotes').value = '';
+      const banner = $('lastReceiptBanner');
+      banner.innerHTML = `
+        <span>Saved <strong>${escapeHtml(res.payment.receipt_number)}</strong></span>
+        <button type="button" class="btn-small" data-open-receipt="${res.payment.id}">View / Send Receipt</button>
+      `;
+      banner.classList.remove('hidden');
+      const reserveMessage = res.payment.category === 'rent'
+        ? ` ZRA reserve ${fmtZmw(res.payment.taxWithheldNgwee)}.`
+        : '';
+      try {
+        await loadAll();
+        showNotice(
+          res.duplicate
+            ? `Payment was already recorded. Receipt ${res.payment.receipt_number}.`
+            : `Payment saved. Receipt ${res.payment.receipt_number}.${reserveMessage}`
+        );
+      } catch (err) {
+        showNotice(
+          `Payment saved. Receipt ${res.payment.receipt_number}.${reserveMessage} Could not refresh the dashboard: ${err.message}`,
+          'error'
+        );
+      }
+    } catch (err) {
+      showNotice(err.message, 'error');
+    }
+  });
 });
 
 $('expenseForm').addEventListener('submit', async (e) => {
@@ -1090,12 +1302,14 @@ $('tenantForm').addEventListener('submit', async (e) => {
         chargeFirstMonthRent: $('tenantChargeMonth').checked,
       }),
     });
+    const addedName = $('tenantName').value.trim() || 'this tenant';
     $('tenantForm').reset();
     $('tenantDueDay').value = '8';
     $('tenantMoveIn').value = todayIso();
     $('tenantChargeMonth').checked = true;
     $('tenantForm').classList.add('hidden');
-    await refreshAfterMutation(`Tenant added. Portal PIN: ${res.generatedPin} (save/share with tenant)`);
+    await refreshAfterMutation(`Tenant added: ${addedName}`);
+    showPinDialog('New Tenant Portal PIN', addedName, res.generatedPin);
   } catch (err) {
     showNotice(err.message, 'error');
   }
@@ -1106,13 +1320,15 @@ $('tenantsList').addEventListener('click', async (e) => {
   if (pinBtn) {
     const id = pinBtn.dataset.resetPin;
     const name = pinBtn.dataset.tenantName;
-    try {
-      const res = await api(`/api/tenants/${id}/pin`, { method: 'POST', body: '{}' });
-      alert(`New Tenant Portal PIN for ${name}:\n\n${res.pin}\n\nShare this 6-digit PIN with them along with their phone number.`);
-      await refreshAfterMutation(`New PIN generated for ${name}.`);
-    } catch (err) {
-      showNotice(err.message, 'error');
-    }
+    await withButtonLock(pinBtn, async () => {
+      try {
+        const res = await api(`/api/tenants/${id}/pin`, { method: 'POST', body: '{}' });
+        await refreshAfterMutation(`New PIN generated for ${name}. Existing tenant sessions were signed out.`);
+        showPinDialog('Tenant Portal PIN Reset', name, res.pin);
+      } catch (err) {
+        showNotice(err.message, 'error');
+      }
+    });
     return;
   }
 
@@ -1124,38 +1340,41 @@ $('tenantsList').addEventListener('click', async (e) => {
     `Remove ${name}?\n\nTheir name and phone number will be permanently erased, while past payment amounts stay in your totals.`
   );
   if (!confirmed) return;
-  try {
-    await api(`/api/tenants/${id}`, { method: 'DELETE' });
-    await refreshAfterMutation('Tenant personal data erased and bed freed');
-  } catch (err) {
-    showNotice(err.message, 'error');
-  }
+  await withButtonLock(btn, async () => {
+    try {
+      await api(`/api/tenants/${id}`, { method: 'DELETE' });
+      await refreshAfterMutation('Tenant personal data erased and bed freed');
+    } catch (err) {
+      showNotice(err.message, 'error');
+    }
+  });
 });
 
 $('tenantSuggestionsList').addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-review-suggestion]');
   if (!btn) return;
-  btn.disabled = true;
-  try {
-    await api(`/api/suggestions/${encodeURIComponent(btn.dataset.reviewSuggestion)}/review`, {
-      method: 'POST',
-    });
-    const suggestionId = btn.dataset.reviewSuggestion;
-    state.suggestions = state.suggestions.map((suggestion) =>
-      suggestion.id === suggestionId
-        ? { ...suggestion, status: 'reviewed' }
-        : suggestion
-    );
-    renderTenantSuggestions();
-    showNotice('Suggestion marked as reviewed');
+  await withButtonLock(btn, async () => {
     try {
-      await loadTenantSuggestions();
+      await api(`/api/suggestions/${encodeURIComponent(btn.dataset.reviewSuggestion)}/review`, {
+        method: 'POST',
+      });
+      const suggestionId = btn.dataset.reviewSuggestion;
+      state.suggestions = state.suggestions.map((suggestion) =>
+        suggestion.id === suggestionId
+          ? { ...suggestion, status: 'reviewed' }
+          : suggestion
+      );
+      renderTenantSuggestions();
+      showNotice('Suggestion marked as reviewed');
+      try {
+        await loadTenantSuggestions();
+      } catch (err) {
+        showNotice(`Suggestion marked as reviewed. Refresh failed: ${err.message}`, 'warning');
+      }
     } catch (err) {
-      showNotice(`Suggestion marked as reviewed. Refresh failed: ${err.message}`, 'warning');
+      showNotice(err.message, 'error');
     }
-  } catch (err) {
-    showNotice(err.message, 'error');
-  }
+  });
 });
 
 $('refreshSuggestionsBtn').addEventListener('click', async () => {
@@ -1298,6 +1517,7 @@ async function openReceipt(paymentId) {
       r.category === 'rent' && r.status === 'confirmed' && !r.fiscalization;
     fiscalizeBtn.classList.toggle('hidden', !canFiscalize);
     $('receiptModal').classList.remove('hidden');
+    $('receiptCloseBtn').focus();
   } catch (err) {
     showNotice(err.message, 'error');
   }
@@ -1306,6 +1526,7 @@ async function openReceipt(paymentId) {
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-open-receipt]');
   if (btn) {
+    state.lastFocusedBeforeModal = btn;
     openReceipt(btn.dataset.openReceipt);
   }
 
@@ -1313,58 +1534,114 @@ document.addEventListener('click', (e) => {
   if (reverseBtn) {
     const paymentId = reverseBtn.dataset.reversePayment;
     if (!window.confirm('Reverse this payment? The receipt will remain in the audit history and tax totals will be recalculated.')) return;
-    api(`/api/payments/${paymentId}/reverse`, { method: 'POST' })
-      .then(() => refreshAfterMutation('Payment reversed. Tax totals have been recalculated.'))
-      .catch((err) => showNotice(err.message, 'error'));
+    withButtonLock(reverseBtn, () =>
+      api(`/api/payments/${paymentId}/reverse`, { method: 'POST' })
+        .then(() => refreshAfterMutation('Payment reversed. Tax totals have been recalculated.'))
+        .catch((err) => showNotice(err.message, 'error'))
+    );
   }
 
   const issueInvoiceBtn = e.target.closest('[data-issue-invoice]');
   if (issueInvoiceBtn) {
-    api(`/api/invoices/${issueInvoiceBtn.dataset.issueInvoice}/issue`, { method: 'POST' })
-      .then(() => refreshAfterMutation('Invoice issued with a sequential invoice number.'))
-      .catch((err) => showNotice(err.message, 'error'));
+    withButtonLock(issueInvoiceBtn, () =>
+      api(`/api/invoices/${issueInvoiceBtn.dataset.issueInvoice}/issue`, { method: 'POST' })
+        .then(() => refreshAfterMutation('Invoice issued with a sequential invoice number.'))
+        .catch((err) => showNotice(err.message, 'error'))
+    );
+  }
+
+  const deleteInvoiceBtn = e.target.closest('[data-delete-invoice]');
+  if (deleteInvoiceBtn) {
+    if (!window.confirm('Delete this draft invoice?')) return;
+    withButtonLock(deleteInvoiceBtn, () =>
+      api(`/api/invoices/${deleteInvoiceBtn.dataset.deleteInvoice}`, { method: 'DELETE' })
+        .then(() => refreshAfterMutation('Draft invoice deleted.'))
+        .catch((err) => showNotice(err.message, 'error'))
+    );
   }
 
   const fiscalizeInvoiceBtn = e.target.closest('[data-fiscalize-invoice]');
   if (fiscalizeInvoiceBtn) {
-    api(`/api/invoices/${fiscalizeInvoiceBtn.dataset.fiscalizeInvoice}/fiscalize`, { method: 'POST' })
-      .then((response) => refreshAfterMutation(response.result.mode === 'mock'
+    withButtonLock(fiscalizeInvoiceBtn, () =>
+      api(`/api/invoices/${fiscalizeInvoiceBtn.dataset.fiscalizeInvoice}/fiscalize`, { method: 'POST' })
+        .then((response) => refreshAfterMutation(response.result.mode === 'mock'
           ? 'Mock mode does not issue fiscal codes or QR codes.'
           : 'Invoice fiscalized by the configured provider.'))
-      .catch((err) => showNotice(err.message, 'error'));
+        .catch((err) => showNotice(err.message, 'error'))
+    );
   }
 
   const issueCreditNoteBtn = e.target.closest('[data-issue-credit-note]');
   if (issueCreditNoteBtn) {
-    api(`/api/credit-notes/${issueCreditNoteBtn.dataset.issueCreditNote}/issue`, { method: 'POST' })
-      .then(() => refreshAfterMutation('Credit note issued and linked to its invoice.'))
-      .catch((err) => showNotice(err.message, 'error'));
+    withButtonLock(issueCreditNoteBtn, () =>
+      api(`/api/credit-notes/${issueCreditNoteBtn.dataset.issueCreditNote}/issue`, { method: 'POST' })
+        .then(() => refreshAfterMutation('Credit note issued and linked to its invoice.'))
+        .catch((err) => showNotice(err.message, 'error'))
+    );
+  }
+
+  const deleteCreditNoteBtn = e.target.closest('[data-delete-credit-note]');
+  if (deleteCreditNoteBtn) {
+    if (!window.confirm('Delete this draft credit note?')) return;
+    withButtonLock(deleteCreditNoteBtn, () =>
+      api(`/api/credit-notes/${deleteCreditNoteBtn.dataset.deleteCreditNote}`, { method: 'DELETE' })
+        .then(() => refreshAfterMutation('Draft credit note deleted.'))
+        .catch((err) => showNotice(err.message, 'error'))
+    );
   }
 });
 
-$('receiptFiscalizeBtn').addEventListener('click', async () => {
+$('receiptFiscalizeBtn').addEventListener('click', async (e) => {
   if (!state.activeReceipt) return;
   const paymentId = state.activeReceipt.id;
-  try {
-    const response = await api(`/api/payments/${paymentId}/fiscalize`, { method: 'POST' });
-    if (response.result.mode === 'mock') {
-      showNotice('Mock mode does not issue fiscal codes or QR codes.');
-      return;
+  await withButtonLock(e.currentTarget, async () => {
+    try {
+      const response = await api(`/api/payments/${paymentId}/fiscalize`, { method: 'POST' });
+      if (response.result.mode === 'mock') {
+        showNotice('Mock mode does not issue fiscal codes or QR codes.');
+        return;
+      }
+      await refreshAfterMutation('Receipt fiscalized by the configured provider.');
+      await openReceipt(paymentId);
+    } catch (err) {
+      showNotice(err.message, 'error');
     }
-    await refreshAfterMutation('Receipt fiscalized by the configured provider.');
-    await openReceipt(paymentId);
-  } catch (err) {
-    showNotice(err.message, 'error');
-  }
+  });
 });
 
-$('receiptCloseBtn').addEventListener('click', () => {
-  $('receiptModal').classList.add('hidden');
-});
+$('receiptCloseBtn').addEventListener('click', closeReceiptModal);
 
 $('receiptModal').addEventListener('click', (e) => {
   if (e.target === $('receiptModal')) {
-    $('receiptModal').classList.add('hidden');
+    closeReceiptModal();
+  }
+});
+
+$('pinCloseBtn').addEventListener('click', closePinDialog);
+
+$('pinModal').addEventListener('click', (e) => {
+  if (e.target === $('pinModal')) {
+    closePinDialog();
+  }
+});
+
+$('pinCopyBtn').addEventListener('click', async () => {
+  const pin = $('pinModalCode').textContent.trim();
+  if (!pin) return;
+  try {
+    await navigator.clipboard.writeText(pin);
+    showNotice('PIN copied to clipboard');
+  } catch {
+    showNotice('Could not copy automatically — write down the PIN shown on screen', 'warning');
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('pinModal').classList.contains('hidden')) {
+    closePinDialog();
+  } else if (!$('receiptModal').classList.contains('hidden')) {
+    closeReceiptModal();
   }
 });
 
@@ -1418,15 +1695,15 @@ function renderSmsSection() {
                 <span>Enabled</span>
               </label>
             </div>
-            <textarea class="tpl-body">${escapeHtml(t.body_template)}</textarea>
+            <textarea class="tpl-body" maxlength="1000">${escapeHtml(t.body_template)}</textarea>
             <div class="sms-tpl-controls">
               ${
                 offsetLbl
                   ? `<label style="flex-direction: row; align-items: center; gap: 6px; font-weight: 500;">
                       <span>${offsetLbl}</span>
-                      <input type="number" min="0" max="30" class="sms-offset-input tpl-offset" value="${t.days_offset}" />
+                      <input type="number" min="1" max="30" class="sms-offset-input tpl-offset" value="${t.days_offset}" />
                     </label>`
-                  : `<span class="item-sub">${t.key === 'on_due' ? 'Sends on due date' : 'Sends immediately when payment is logged'}</span><input type="hidden" class="tpl-offset" value="${t.days_offset}" />`
+                  : `<span class="item-sub">${t.key === 'on_due' ? 'Sends on due date' : 'Sends immediately when payment is logged'}</span><input type="hidden" class="tpl-offset" value="0" />`
               }
               <button type="button" class="btn-small" data-save-tpl="${escapeHtml(t.key)}">Save</button>
             </div>
@@ -1448,7 +1725,7 @@ function renderSmsSection() {
             : l.status === 'failed'
               ? 'status-overdue'
               : 'status-upcoming';
-        const timeStr = (l.sentAt || '').replace('T', ' ').slice(0, 16);
+        const timeStr = formatLusakaTimestamp(l.sentAt);
         return `
           <div class="list-item">
             <div>
@@ -1469,6 +1746,8 @@ function renderSmsSection() {
       })
       .join('');
   }
+  const smsMore = $('smsLogsMoreNote');
+  if (smsMore) smsMore.classList.toggle('hidden', !state.hasMoreSmsLogs);
 }
 
 $('smsTemplatesList').addEventListener('click', async (e) => {
@@ -1480,30 +1759,34 @@ $('smsTemplatesList').addEventListener('click', async (e) => {
   const daysOffset = Number(card.querySelector('.tpl-offset').value || 0);
   const isEnabled = card.querySelector('.tpl-enabled').checked;
 
-  try {
-    await api(`/api/sms/templates/${encodeURIComponent(key)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ bodyTemplate, daysOffset, isEnabled }),
-    });
-    await loadSmsData();
-    showNotice('SMS template saved');
-  } catch (err) {
-    showNotice(err.message, 'error');
-  }
+  await withButtonLock(btn, async () => {
+    try {
+      await api(`/api/sms/templates/${encodeURIComponent(key)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ bodyTemplate, daysOffset, isEnabled }),
+      });
+      await loadSmsData();
+      showNotice('SMS template saved');
+    } catch (err) {
+      showNotice(err.message, 'error');
+    }
+  });
 });
 
-$('runRemindersBtn').addEventListener('click', async () => {
-  try {
-    const res = await api('/api/sms/run-reminders', { method: 'POST' });
-    const s = res.summary;
-    const box = $('smsRunSummary');
-    box.textContent = `Checked ${s.today} (${s.mode} mode): ${s.sentOrMocked} sent/logged, ${s.skippedAlreadySent} already sent today, ${s.failed} failed.`;
-    box.classList.remove('hidden');
-    await loadSmsData();
-    showNotice(`Reminder check done (${s.sentOrMocked} sent/logged)`);
-  } catch (err) {
-    showNotice(err.message, 'error');
-  }
+$('runRemindersBtn').addEventListener('click', async (e) => {
+  await withButtonLock(e.currentTarget, async () => {
+    try {
+      const res = await api('/api/sms/run-reminders', { method: 'POST' });
+      const s = res.summary;
+      const box = $('smsRunSummary');
+      box.textContent = `Checked ${s.today} (${s.mode} mode): ${s.sentOrMocked} sent/logged, ${s.skippedAlreadySent} already sent today, ${s.failed} failed.`;
+      box.classList.remove('hidden');
+      await loadSmsData();
+      showNotice(`Reminder check done (${s.sentOrMocked} sent/logged)`);
+    } catch (err) {
+      showNotice(err.message, 'error');
+    }
+  });
 });
 
 $('refreshSmsBtn').addEventListener('click', async () => {

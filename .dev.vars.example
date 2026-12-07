@@ -1,6 +1,9 @@
 # Copy this file to .dev.vars (or run: npm run setup-secrets)
 DATABASE_URL="postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require"
 ENCRYPTION_KEY="base64-encoded-32-byte-key"
+# Optional separate HMAC key for tenant phone hashes (recommended on new databases;
+# falls back to ENCRYPTION_KEY when omitted for existing databases).
+PHONE_HASH_KEY="base64-encoded-32-byte-key"
 SESSION_SECRET="base64-encoded-32-byte-secret"
 ADMIN_PASSWORD_HASH="pbkdf2:100000:saltBase64:hashBase64"
 
@@ -12,3 +15,13 @@ ADMIN_PHONE="+260977000000"
 AT_USERNAME=""
 AT_API_KEY=""
 AT_SENDER_ID=""
+
+# Optional ZRA Smart Invoice VSDC middleware (store API keys as Worker secrets in production)
+ZRA_VSDC_SANDBOX_URL=""
+ZRA_VSDC_SANDBOX_API_KEY=""
+ZRA_VSDC_PRODUCTION_URL=""
+ZRA_VSDC_PRODUCTION_API_KEY=""
+
+# Optional local seed settings (never use --reset on production databases)
+DEMO_TENANT_PIN="123456"
+ALLOW_DB_RESET="true"

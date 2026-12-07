@@ -2,12 +2,12 @@ import { decryptText, encryptText, normalizeZambianPhone } from './crypto';
 import { computeTenantRentStatus, diffDaysIso, getLusakaToday, type RentChargeItem } from './dashboard';
 import {
   getDb,
+  claimSmsLog,
   claimZraFilingReminder,
+  finishSmsLog,
   finishZraFilingReminder,
   getLandlordProfile,
   getZraMonthlyReturn,
-  hasSmsAlreadySent,
-  insertSmsLog,
   listActiveRentCharges,
   listSmsTemplates,
   listTenantsWithBalances,
@@ -61,11 +61,13 @@ export async function sendSms(env: Env, toPhone: string, message: string): Promi
     };
   }
 
-  if (!env.AT_USERNAME || !env.AT_API_KEY) {
+  if (!env.AT_API_KEY || (mode === 'live' && !env.AT_USERNAME)) {
     return {
       status: 'failed',
       providerMessageId: null,
-      errorText: 'AT_USERNAME or AT_API_KEY is not configured',
+      errorText: mode === 'live'
+        ? 'AT_USERNAME or AT_API_KEY is not configured'
+        : 'AT_API_KEY is not configured',
     };
   }
 
@@ -75,7 +77,7 @@ export async function sendSms(env: Env, toPhone: string, message: string): Promi
       : 'https://api.africastalking.com/version1/messaging';
 
   const params = new URLSearchParams();
-  params.set('username', mode === 'sandbox' ? 'sandbox' : env.AT_USERNAME);
+  params.set('username', mode === 'sandbox' ? 'sandbox' : env.AT_USERNAME!);
   params.set('to', toPhone);
   params.set('message', message);
   params.set('bulkSmsMode', '1');
@@ -215,42 +217,60 @@ export async function runScheduledReminders(env: Env) {
 
     if (!matchedKey || !periodKey) continue;
 
-    const already = await hasSmsAlreadySent(sql, row.id, matchedKey, periodKey);
-    if (already) {
-      skippedAlreadySent++;
-      continue;
+    let logId: string | null = null;
+    try {
+      const fullName = await decryptText(row.full_name_enc, env.ENCRYPTION_KEY);
+      const phone = await decryptText(row.phone_enc, env.ENCRYPTION_KEY);
+      const tpl = templateMap.get(matchedKey)!;
+
+      const message = renderSmsTemplate(tpl.body_template, {
+        name: fullName,
+        room: row.room_number || 'your room',
+        amount: formatZmw(computed.rentBalanceNgwee),
+        due_date: computed.oldestUnpaidDueDate,
+        days_overdue: Math.max(0, daysDiff),
+        house: houseName,
+      });
+
+      const messageEnc = await encryptText(message, env.ENCRYPTION_KEY);
+      logId = await claimSmsLog(sql, {
+        tenantId: row.id,
+        templateKey: matchedKey,
+        recipientRole: 'tenant',
+        periodKey,
+        messageEnc,
+      });
+      if (!logId) {
+        skippedAlreadySent++;
+        continue;
+      }
+
+      attempted++;
+      const result = await sendSms(env, phone, message);
+      await finishSmsLog(sql, logId, {
+        status: result.status,
+        providerMessageId: result.providerMessageId,
+        errorText: result.errorText,
+      });
+
+      if (result.status === 'failed') failed++;
+      else sentOrMocked++;
+    } catch (err) {
+      failed++;
+      const errorText = err instanceof Error ? err.message : 'Unexpected SMS reminder error';
+      console.error(`SMS reminder failed for tenant ${row.id}:`, err);
+      if (logId) {
+        try {
+          await finishSmsLog(sql, logId, {
+            status: 'failed',
+            providerMessageId: null,
+            errorText,
+          });
+        } catch (finishErr) {
+          console.error(`Could not mark SMS log ${logId} as failed:`, finishErr);
+        }
+      }
     }
-
-    const fullName = await decryptText(row.full_name_enc, env.ENCRYPTION_KEY);
-    const phone = await decryptText(row.phone_enc, env.ENCRYPTION_KEY);
-    const tpl = templateMap.get(matchedKey)!;
-
-    const message = renderSmsTemplate(tpl.body_template, {
-      name: fullName,
-      room: row.room_number || 'your room',
-      amount: formatZmw(computed.rentBalanceNgwee),
-      due_date: computed.oldestUnpaidDueDate,
-      days_overdue: Math.max(0, daysDiff),
-      house: houseName,
-    });
-
-    attempted++;
-    const result = await sendSms(env, phone, message);
-    const messageEnc = await encryptText(message, env.ENCRYPTION_KEY);
-
-    await insertSmsLog(sql, {
-      tenantId: row.id,
-      templateKey: matchedKey,
-      recipientRole: 'tenant',
-      periodKey,
-      messageEnc,
-      status: result.status,
-      providerMessageId: result.providerMessageId,
-      errorText: result.errorText,
-    });
-
-    if (result.status === 'failed') failed++;
-    else sentOrMocked++;
   }
 
   return {
@@ -347,9 +367,6 @@ export async function notifyAdminPaymentLogged(
   const tpl = templates.find((t) => t.key === 'payment_logged');
   if (!tpl || !tpl.is_enabled) return;
 
-  const already = await hasSmsAlreadySent(sql, input.tenantId, 'payment_logged', input.paymentId);
-  if (already) return;
-
   const message = renderSmsTemplate(tpl.body_template, {
     name: input.tenantName,
     room: input.roomNumber || 'No room',
@@ -359,30 +376,42 @@ export async function notifyAdminPaymentLogged(
     house: env.HOUSE_NAME || 'Zoi Boarding House',
   });
 
-  const mode = env.SMS_MODE || 'mock';
-  let result: SendResult;
-  if (mode !== 'mock') {
-    if (!env.ADMIN_PHONE) {
-      result = {
-        status: 'failed',
-        providerMessageId: null,
-        errorText: 'ADMIN_PHONE is not configured',
-      };
-    } else {
-      const normalized = normalizeZambianPhone(env.ADMIN_PHONE);
-      result = await sendSms(env, normalized, message);
-    }
-  } else {
-    result = await sendSms(env, env.ADMIN_PHONE || 'admin', message);
-  }
-
   const messageEnc = await encryptText(message, env.ENCRYPTION_KEY);
-  await insertSmsLog(sql, {
+  const logId = await claimSmsLog(sql, {
     tenantId: input.tenantId,
     templateKey: 'payment_logged',
     recipientRole: 'admin',
     periodKey: input.paymentId,
     messageEnc,
+  });
+  if (!logId) return;
+
+  const mode = env.SMS_MODE || 'mock';
+  let result: SendResult;
+  try {
+    if (mode !== 'mock') {
+      if (!env.ADMIN_PHONE) {
+        result = {
+          status: 'failed',
+          providerMessageId: null,
+          errorText: 'ADMIN_PHONE is not configured',
+        };
+      } else {
+        const normalized = normalizeZambianPhone(env.ADMIN_PHONE);
+        result = await sendSms(env, normalized, message);
+      }
+    } else {
+      result = await sendSms(env, env.ADMIN_PHONE || 'admin', message);
+    }
+  } catch (err) {
+    result = {
+      status: 'failed',
+      providerMessageId: null,
+      errorText: err instanceof Error ? err.message : 'Could not prepare admin payment SMS',
+    };
+  }
+
+  await finishSmsLog(sql, logId, {
     status: result.status,
     providerMessageId: result.providerMessageId,
     errorText: result.errorText,

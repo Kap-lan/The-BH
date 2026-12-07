@@ -24,9 +24,10 @@ CREATE TABLE IF NOT EXISTS tenants (
   pin_hash            TEXT,
   failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
   pin_locked_until    TIMESTAMPTZ,
+  session_version     INTEGER NOT NULL DEFAULT 1,
   due_day             INTEGER NOT NULL DEFAULT 8 CHECK (due_day BETWEEN 1 AND 28),
   rent_override_ngwee INTEGER CHECK (rent_override_ngwee > 0),
-  move_in_date        DATE NOT NULL DEFAULT CURRENT_DATE,
+  move_in_date        DATE NOT NULL DEFAULT (NOW() AT TIME ZONE 'Africa/Lusaka')::date,
   move_out_date       DATE,
   is_active           BOOLEAN NOT NULL DEFAULT TRUE,
   deleted_at          TIMESTAMPTZ,
@@ -37,7 +38,17 @@ CREATE TABLE IF NOT EXISTS tenants (
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pin_hash TEXT;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS failed_pin_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pin_locked_until TIMESTAMPTZ;
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS admin_auth_state (
+  id              SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until    TIMESTAMPTZ,
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO admin_auth_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS tenant_suggestions (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -122,7 +133,7 @@ BEGIN
       NEW.move_in_date,
       CASE
         WHEN NEW.is_active AND NEW.deleted_at IS NULL THEN NULL
-        ELSE GREATEST(COALESCE(NEW.move_out_date, CURRENT_DATE), NEW.move_in_date)
+        ELSE GREATEST(COALESCE(NEW.move_out_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::date), NEW.move_in_date)
       END,
       lease_rent_ngwee,
       CASE WHEN NEW.is_active AND NEW.deleted_at IS NULL THEN 'active' ELSE 'ended' END
@@ -145,7 +156,7 @@ BEGIN
   IF NEW.room_id IS NULL OR NOT NEW.is_active OR NEW.deleted_at IS NOT NULL THEN
     UPDATE leases
     SET status = 'ended',
-        end_date = GREATEST(COALESCE(NEW.move_out_date, CURRENT_DATE), start_date)
+        end_date = GREATEST(COALESCE(NEW.move_out_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::date), start_date)
     WHERE tenant_id = NEW.id AND status = 'active';
   END IF;
   RETURN NEW;
@@ -194,9 +205,16 @@ CREATE TABLE IF NOT EXISTS payments (
   status         TEXT NOT NULL DEFAULT 'confirmed'
                  CHECK (status IN ('pending', 'confirmed', 'failed', 'reversed')),
   receipt_number TEXT NOT NULL UNIQUE,
+  idempotency_key TEXT,
   notes          TEXT,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_idempotency_key
+  ON payments (idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_tenants_room_active
   ON tenants (room_id)
@@ -229,15 +247,22 @@ CREATE TABLE IF NOT EXISTS sms_logs (
   recipient_role      TEXT NOT NULL CHECK (recipient_role IN ('tenant', 'admin')),
   period_key          TEXT,
   message_enc         TEXT NOT NULL,
-  status              TEXT NOT NULL CHECK (status IN ('sent', 'mocked', 'failed')),
+  status              TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'mocked', 'failed')),
   provider_message_id TEXT,
   error_text          TEXT,
   sent_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_logs_dedupe
+-- Safe migration to allow atomic 'pending' SMS claims on existing databases
+ALTER TABLE sms_logs DROP CONSTRAINT IF EXISTS sms_logs_status_check;
+ALTER TABLE sms_logs
+  ADD CONSTRAINT sms_logs_status_check
+  CHECK (status IN ('pending', 'sent', 'mocked', 'failed'));
+
+DROP INDEX IF EXISTS idx_sms_logs_dedupe;
+CREATE UNIQUE INDEX idx_sms_logs_dedupe
   ON sms_logs (tenant_id, template_key, period_key)
-  WHERE tenant_id IS NOT NULL AND period_key IS NOT NULL AND status IN ('sent', 'mocked');
+  WHERE tenant_id IS NOT NULL AND period_key IS NOT NULL AND status IN ('pending', 'sent', 'mocked');
 
 CREATE INDEX IF NOT EXISTS idx_sms_logs_sent_at
   ON sms_logs (sent_at DESC);
@@ -323,8 +348,10 @@ CREATE TABLE IF NOT EXISTS invoice_number_counters (
   last_number   INTEGER NOT NULL DEFAULT 0 CHECK (last_number >= 0)
 );
 
+DROP INDEX IF EXISTS idx_invoices_tenant_billing_period;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_tenant_billing_period
-  ON invoices (tenant_id, billing_period_start, billing_period_end);
+  ON invoices (tenant_id, billing_period_start, billing_period_end)
+  WHERE source_charge_id IS NOT NULL AND status <> 'VOIDED_BY_CREDIT_NOTE';
 
 CREATE TABLE IF NOT EXISTS invoice_lines (
   id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -354,6 +381,16 @@ DECLARE
   invoice_row invoices%ROWTYPE;
   line_row RECORD;
 BEGIN
+  IF p_period_end < p_period_start THEN
+    RAISE EXCEPTION 'Billing period end date cannot be earlier than start date';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM tenants WHERE id = p_tenant_id AND deleted_at IS NULL
+  ) THEN
+    RAISE EXCEPTION 'Tenant not found or has been removed';
+  END IF;
+
   IF p_lines IS NULL OR jsonb_typeof(p_lines) <> 'array' THEN
     RAISE EXCEPTION 'Invoice lines must be a JSON array';
   END IF;
@@ -374,6 +411,32 @@ BEGIN
   END LOOP;
 
   RETURN NEXT invoice_row;
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION delete_draft_invoice(p_invoice_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+AS $function$
+DECLARE
+  invoice_status TEXT;
+BEGIN
+  SELECT status INTO invoice_status
+  FROM invoices
+  WHERE id = p_invoice_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+
+  IF invoice_status <> 'DRAFT' THEN
+    RAISE EXCEPTION 'Issued invoices cannot be deleted';
+  END IF;
+
+  DELETE FROM invoice_lines WHERE invoice_id = p_invoice_id;
+  DELETE FROM invoices WHERE id = p_invoice_id;
+  RETURN TRUE;
 END
 $function$;
 
@@ -491,7 +554,10 @@ BEGIN
       p_room_id,
       'rent',
       date_trunc('month', p_move_in_date)::DATE,
-      make_date(EXTRACT(YEAR FROM p_move_in_date)::INTEGER, EXTRACT(MONTH FROM p_move_in_date)::INTEGER, p_due_day),
+      GREATEST(
+        make_date(EXTRACT(YEAR FROM p_move_in_date)::INTEGER, EXTRACT(MONTH FROM p_move_in_date)::INTEGER, p_due_day),
+        p_move_in_date
+      ),
       rent_amount,
       'Monthly Rent'
     );
@@ -635,8 +701,22 @@ BEGIN
     RAISE EXCEPTION 'Fiscalized or processing receipts require resolution before reversal';
   END IF;
 
+  IF OLD.zra_fiscalized = TRUE AND (
+       NEW.zra_fiscalized IS DISTINCT FROM OLD.zra_fiscalized
+       OR NEW.zra_fiscalization_status IS DISTINCT FROM OLD.zra_fiscalization_status
+       OR NEW.zra_fiscalization_started_at IS DISTINCT FROM OLD.zra_fiscalization_started_at
+       OR NEW.sdc_id IS DISTINCT FROM OLD.sdc_id
+       OR NEW.fiscal_invoice_number IS DISTINCT FROM OLD.fiscal_invoice_number
+       OR NEW.fiscal_signature IS DISTINCT FROM OLD.fiscal_signature
+       OR NEW.vsdc_timestamp IS DISTINCT FROM OLD.vsdc_timestamp
+       OR NEW.zra_qr_url IS DISTINCT FROM OLD.zra_qr_url
+  ) THEN
+    RAISE EXCEPTION 'Fiscalized ZRA receipt details cannot be modified';
+  END IF;
+
   IF OLD.status = 'confirmed' AND (
        NEW.status NOT IN ('confirmed', 'reversed')
+       OR (OLD.zra_fiscalized = TRUE AND NEW.status = 'reversed')
        OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
        OR NEW.category IS DISTINCT FROM OLD.category
        OR NEW.paid_at IS DISTINCT FROM OLD.paid_at
@@ -730,57 +810,16 @@ BEGIN
         LIMIT 1
       ) AS applied_tax_config_id
     FROM ordered_events oe
-  )
-  UPDATE payments p
-  SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,
-      tax_withheld_for_zra_zmw = c.marginal_tax_ngwee / 100.0,
-      net_landlord_cash_zmw = (p.amount_ngwee - c.marginal_tax_ngwee) / 100.0,
-      tax_config_id = c.applied_tax_config_id
-  FROM computed c
-  WHERE c.event_source = 'payment' AND p.id = c.id;
-
-  WITH income_events AS (
-    SELECT
-      p.id,
-      'payment'::TEXT AS event_source,
-      p.amount_ngwee::BIGINT AS amount_ngwee,
-      p.paid_at AS event_at
-    FROM payments p
-    WHERE p.category = 'rent'
-      AND p.status = 'confirmed'
-      AND EXTRACT(YEAR FROM p.paid_at AT TIME ZONE 'Africa/Lusaka')::INTEGER = p_tax_year
-    UNION ALL
-    SELECT
-      d.id,
-      'deposit_forfeiture'::TEXT AS event_source,
-      d.amount_ngwee::BIGINT AS amount_ngwee,
-      d.effective_at AS event_at
-    FROM deposit_transactions d
-    WHERE d.transaction_type = 'forfeiture_rent'
-      AND EXTRACT(YEAR FROM d.effective_at AT TIME ZONE 'Africa/Lusaka')::INTEGER = p_tax_year
   ),
-  ordered_events AS (
-    SELECT
-      e.*,
-      (e.event_at AT TIME ZONE 'Africa/Lusaka')::DATE AS event_date,
-      SUM(e.amount_ngwee) OVER (
-        ORDER BY e.event_at, e.event_source, e.id
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) AS ytd_after_ngwee
-    FROM income_events e
-  ),
-  computed AS (
-    SELECT
-      oe.*,
-      rental_tax_liability_ngwee(oe.ytd_after_ngwee::BIGINT, oe.event_date)
-        - rental_tax_liability_ngwee((oe.ytd_after_ngwee - oe.amount_ngwee)::BIGINT, oe.event_date) AS marginal_tax_ngwee,
-      (
-        SELECT id FROM tax_configs
-        WHERE effective_from <= oe.event_date
-        ORDER BY effective_from DESC
-        LIMIT 1
-      ) AS applied_tax_config_id
-    FROM ordered_events oe
+  updated_payments AS (
+    UPDATE payments p
+    SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,
+        tax_withheld_for_zra_zmw = c.marginal_tax_ngwee / 100.0,
+        net_landlord_cash_zmw = (p.amount_ngwee - c.marginal_tax_ngwee) / 100.0,
+        tax_config_id = c.applied_tax_config_id
+    FROM computed c
+    WHERE c.event_source = 'payment' AND p.id = c.id
+    RETURNING p.id
   )
   UPDATE deposit_transactions d
   SET ytd_rent_after_zmw = c.ytd_after_ngwee / 100.0,
@@ -808,8 +847,9 @@ AS $function$
 DECLARE
   old_year INTEGER;
   new_year INTEGER;
-  deposit_id UUID;
+  v_deposit_id UUID;
   receipt_transaction_id UUID;
+  current_balance_ngwee BIGINT;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
     old_year := EXTRACT(YEAR FROM OLD.paid_at AT TIME ZONE 'Africa/Lusaka')::INTEGER;
@@ -825,7 +865,10 @@ BEGIN
     UPDATE payments
     SET ytd_rent_after_zmw = 0,
         tax_withheld_for_zra_zmw = 0,
-        net_landlord_cash_zmw = CASE WHEN NEW.status = 'confirmed' THEN NEW.amount_ngwee / 100.0 ELSE 0 END,
+        net_landlord_cash_zmw = CASE
+          WHEN NEW.status = 'confirmed' AND NEW.category = 'rent' THEN NEW.amount_ngwee / 100.0
+          ELSE 0
+        END,
         tax_config_id = NULL
     WHERE id = NEW.id;
   END IF;
@@ -835,24 +878,32 @@ BEGIN
     VALUES (NEW.tenant_id)
     ON CONFLICT (tenant_id) DO NOTHING;
 
-    SELECT id INTO deposit_id FROM deposits WHERE tenant_id = NEW.tenant_id;
+    SELECT id INTO v_deposit_id FROM deposits WHERE tenant_id = NEW.tenant_id;
     INSERT INTO deposit_transactions (deposit_id, transaction_type, amount_ngwee, effective_at, payment_id)
-    VALUES (deposit_id, 'received', NEW.amount_ngwee, NEW.paid_at, NEW.id)
+    VALUES (v_deposit_id, 'received', NEW.amount_ngwee, NEW.paid_at, NEW.id)
     ON CONFLICT (payment_id, transaction_type) WHERE payment_id IS NOT NULL DO NOTHING;
   ELSIF TG_OP = 'UPDATE' AND OLD.category = 'deposit' AND OLD.status = 'confirmed'
       AND (NEW.category <> 'deposit' OR NEW.status <> 'confirmed') THEN
-    SELECT id INTO deposit_id FROM deposits WHERE tenant_id = OLD.tenant_id;
+    SELECT id INTO v_deposit_id FROM deposits WHERE tenant_id = OLD.tenant_id FOR UPDATE;
     SELECT id INTO receipt_transaction_id
     FROM deposit_transactions
     WHERE payment_id = OLD.id AND transaction_type = 'received';
 
-    IF deposit_id IS NOT NULL AND receipt_transaction_id IS NOT NULL THEN
+    IF v_deposit_id IS NOT NULL AND receipt_transaction_id IS NOT NULL THEN
+      SELECT db.balance_ngwee INTO current_balance_ngwee
+      FROM deposit_balances db
+      WHERE db.deposit_id = v_deposit_id;
+
+      IF OLD.amount_ngwee > COALESCE(current_balance_ngwee, 0) THEN
+        RAISE EXCEPTION 'Cannot reverse this deposit payment because part or all of the deposit has already been refunded or forfeited';
+      END IF;
+
       INSERT INTO deposit_transactions (
         deposit_id, transaction_type, amount_ngwee, effective_at, payment_id, reverses_transaction_id,
         notes
       )
       VALUES (
-        deposit_id, 'reversal', OLD.amount_ngwee, NOW(), OLD.id, receipt_transaction_id,
+        v_deposit_id, 'reversal', OLD.amount_ngwee, NOW(), OLD.id, receipt_transaction_id,
         'Reversal of deposit payment'
       )
       ON CONFLICT (payment_id, transaction_type) WHERE payment_id IS NOT NULL DO NOTHING;
@@ -885,6 +936,19 @@ BEGIN
       RAISE EXCEPTION 'Invoices must be created as unnumbered drafts';
     END IF;
     RETURN NEW;
+  END IF;
+
+  IF OLD.zra_fiscalized = TRUE AND (
+       NEW.zra_fiscalized IS DISTINCT FROM OLD.zra_fiscalized
+       OR NEW.zra_fiscalization_status IS DISTINCT FROM OLD.zra_fiscalization_status
+       OR NEW.zra_fiscalization_started_at IS DISTINCT FROM OLD.zra_fiscalization_started_at
+       OR NEW.sdc_id IS DISTINCT FROM OLD.sdc_id
+       OR NEW.fiscal_invoice_number IS DISTINCT FROM OLD.fiscal_invoice_number
+       OR NEW.fiscal_signature IS DISTINCT FROM OLD.fiscal_signature
+       OR NEW.vsdc_timestamp IS DISTINCT FROM OLD.vsdc_timestamp
+       OR NEW.zra_qr_url IS DISTINCT FROM OLD.zra_qr_url
+  ) THEN
+    RAISE EXCEPTION 'Fiscalized ZRA invoice details cannot be modified';
   END IF;
 
   IF OLD.status <> 'DRAFT' THEN
@@ -1046,6 +1110,8 @@ BEGIN
   WHERE id = p_invoice_id
   RETURNING * INTO invoice_row;
 
+  PERFORM pg_advisory_xact_lock(62042, hashtext(invoice_row.tenant_id::text));
+
   remaining_invoice_ngwee := invoice_row.total_ngwee;
   FOR income_row IN
     SELECT p.id, p.amount_ngwee - COALESCE(SUM(a.amount_ngwee) FILTER (WHERE a.reversed_at IS NULL), 0) AS available_ngwee
@@ -1104,6 +1170,8 @@ DECLARE
   invoice_vat BIGINT;
   invoice_total BIGINT;
   invoice_status TEXT;
+  invoice_fiscalized BOOLEAN;
+  invoice_fiscal_status TEXT;
 BEGIN
   SELECT * INTO credit_note_row FROM credit_notes WHERE id = p_credit_note_id FOR UPDATE;
   IF NOT FOUND THEN
@@ -1113,9 +1181,15 @@ BEGIN
     RAISE EXCEPTION 'Only draft credit notes can be issued';
   END IF;
 
-  SELECT subtotal_ngwee, vat_amount_ngwee, total_ngwee, status
-  INTO invoice_subtotal, invoice_vat, invoice_total, invoice_status
+  SELECT subtotal_ngwee, vat_amount_ngwee, total_ngwee, status, zra_fiscalized, zra_fiscalization_status
+  INTO invoice_subtotal, invoice_vat, invoice_total, invoice_status, invoice_fiscalized, invoice_fiscal_status
   FROM invoices WHERE id = credit_note_row.invoice_id FOR UPDATE;
+  IF invoice_fiscalized THEN
+    RAISE EXCEPTION 'A fiscalized invoice cannot be credited here until ZRA Smart Invoice credit note fiscalization is supported';
+  END IF;
+  IF invoice_fiscal_status = 'processing' THEN
+    RAISE EXCEPTION 'Wait for invoice fiscalization to finish before issuing a credit note';
+  END IF;
   IF invoice_status IN ('DRAFT', 'VOIDED_BY_CREDIT_NOTE') THEN
     RAISE EXCEPTION 'Credit notes require an issued invoice that has not been fully credited';
   END IF;
@@ -1262,6 +1336,7 @@ DECLARE
   allocation_ngwee BIGINT;
 BEGIN
   IF TG_OP = 'UPDATE' AND OLD.status = 'confirmed' AND NEW.status <> 'confirmed' THEN
+    PERFORM pg_advisory_xact_lock(62042, hashtext(OLD.tenant_id::text));
     FOR invoice_row IN
       UPDATE invoice_payment_allocations
       SET reversed_at = NOW()
@@ -1277,6 +1352,8 @@ BEGIN
      OR (TG_OP = 'UPDATE' AND OLD.status = 'confirmed') THEN
     RETURN NULL;
   END IF;
+
+  PERFORM pg_advisory_xact_lock(62042, hashtext(NEW.tenant_id::text));
 
   remaining_ngwee := NEW.amount_ngwee;
   FOR invoice_row IN
@@ -1299,6 +1376,11 @@ BEGIN
         SELECT SUM(a.amount_ngwee)
         FROM invoice_payment_allocations a
         WHERE a.invoice_id = invoice_row.id AND a.reversed_at IS NULL
+      ), 0)
+      - COALESCE((
+        SELECT SUM(a.amount_ngwee)
+        FROM invoice_deposit_allocations a
+        WHERE a.invoice_id = invoice_row.id
       ), 0),
       0
     ) INTO invoice_balance_ngwee;
@@ -1326,6 +1408,7 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $function$
 DECLARE
+  v_tenant_id UUID;
   invoice_row RECORD;
   remaining_ngwee BIGINT;
   invoice_balance_ngwee BIGINT;
@@ -1335,11 +1418,18 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  SELECT tenant_id INTO v_tenant_id FROM deposits WHERE id = NEW.deposit_id;
+  IF v_tenant_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(62042, hashtext(v_tenant_id::text));
+
   remaining_ngwee := NEW.amount_ngwee;
   FOR invoice_row IN
     SELECT i.id, i.total_ngwee
     FROM invoices i
-    WHERE i.tenant_id = (SELECT tenant_id FROM deposits WHERE id = NEW.deposit_id)
+    WHERE i.tenant_id = v_tenant_id
       AND i.status IN ('ISSUED', 'OVERDUE', 'PARTIALLY_PAID')
     ORDER BY i.due_date, i.issued_at, i.id
     FOR UPDATE OF i
@@ -1456,6 +1546,37 @@ CREATE TRIGGER trg_recalculate_tax_after_deposit_forfeiture
 AFTER INSERT ON deposit_transactions
 FOR EACH ROW EXECUTE FUNCTION recalculate_tax_after_deposit_forfeiture();
 
+CREATE OR REPLACE VIEW tenant_rent_obligations AS
+SELECT
+  i.id,
+  i.tenant_id,
+  date_trunc('month', i.billing_period_start)::date AS period_month,
+  i.due_date,
+  GREATEST(
+    i.total_ngwee - COALESCE((
+      SELECT SUM(cn.amount_ngwee + cn.vat_amount_ngwee)
+      FROM credit_notes cn
+      WHERE cn.invoice_id = i.id AND cn.status = 'ISSUED'
+    ), 0),
+    0
+  )::BIGINT AS amount_ngwee,
+  i.created_at
+FROM invoices i
+WHERE i.status <> 'DRAFT'
+UNION ALL
+SELECT
+  c.id,
+  c.tenant_id,
+  c.period_month,
+  c.due_date,
+  c.amount_ngwee::BIGINT AS amount_ngwee,
+  c.created_at
+FROM charges c
+WHERE c.charge_type = 'rent'
+  AND NOT EXISTS (
+    SELECT 1 FROM invoices i WHERE i.source_charge_id = c.id
+  );
+
 CREATE OR REPLACE FUNCTION record_deposit_adjustment(
   p_tenant_id UUID,
   p_transaction_type TEXT,
@@ -1469,6 +1590,10 @@ AS $function$
 DECLARE
   deposit_row deposits%ROWTYPE;
   available_ngwee BIGINT;
+  v_effective_date DATE;
+  v_current_date DATE;
+  unpaid_as_of_effective BIGINT;
+  unpaid_current BIGINT;
   rent_owed_ngwee BIGINT;
   transaction_row deposit_transactions%ROWTYPE;
 BEGIN
@@ -1495,18 +1620,32 @@ BEGIN
   END IF;
 
   IF p_transaction_type = 'forfeiture_rent' THEN
-    SELECT GREATEST(
-      COALESCE((SELECT SUM(c.amount_ngwee) FROM charges c
-                WHERE c.tenant_id = p_tenant_id AND c.charge_type = 'rent'
-                  AND c.due_date <= (p_effective_at AT TIME ZONE 'Africa/Lusaka')::DATE), 0)
-      - COALESCE((SELECT SUM(p.amount_ngwee) FROM payments p
+    v_effective_date := (p_effective_at AT TIME ZONE 'Africa/Lusaka')::DATE;
+    v_current_date := GREATEST(v_effective_date, (NOW() AT TIME ZONE 'Africa/Lusaka')::DATE);
+
+    SELECT
+      COALESCE((SELECT SUM(o.amount_ngwee) FROM tenant_rent_obligations o
+                WHERE o.tenant_id = p_tenant_id
+                  AND o.due_date <= v_effective_date), 0)
+      - COALESCE((SELECT SUM(p.amount_ngwee::BIGINT) FROM payments p
                   WHERE p.tenant_id = p_tenant_id AND p.category = 'rent' AND p.status = 'confirmed'
-                    AND p.paid_at <= p_effective_at), 0)
+                    AND (p.paid_at AT TIME ZONE 'Africa/Lusaka')::DATE <= v_effective_date), 0)
       - COALESCE((SELECT SUM(d.amount_ngwee) FROM deposit_transactions d
                   WHERE d.deposit_id = deposit_row.id AND d.transaction_type = 'forfeiture_rent'
-                    AND d.effective_at <= p_effective_at), 0),
-      0
-    ) INTO rent_owed_ngwee;
+                    AND (d.effective_at AT TIME ZONE 'Africa/Lusaka')::DATE <= v_effective_date), 0)
+    INTO unpaid_as_of_effective;
+
+    SELECT
+      COALESCE((SELECT SUM(o.amount_ngwee) FROM tenant_rent_obligations o
+                WHERE o.tenant_id = p_tenant_id
+                  AND o.due_date <= v_current_date), 0)
+      - COALESCE((SELECT SUM(p.amount_ngwee::BIGINT) FROM payments p
+                  WHERE p.tenant_id = p_tenant_id AND p.category = 'rent' AND p.status = 'confirmed'), 0)
+      - COALESCE((SELECT SUM(d.amount_ngwee) FROM deposit_transactions d
+                  WHERE d.deposit_id = deposit_row.id AND d.transaction_type = 'forfeiture_rent'), 0)
+    INTO unpaid_current;
+
+    rent_owed_ngwee := GREATEST(LEAST(unpaid_as_of_effective, unpaid_current), 0);
     IF p_amount_ngwee > rent_owed_ngwee THEN
       RAISE EXCEPTION 'Rent forfeiture cannot exceed the tenant''s unpaid rent balance';
     END IF;
@@ -1544,6 +1683,12 @@ SELECT c.tenant_id, SUM(c.amount_ngwee)::BIGINT
 FROM charges c
 WHERE c.charge_type = 'deposit'
 GROUP BY c.tenant_id
+ON CONFLICT (tenant_id) DO NOTHING;
+
+INSERT INTO deposits (tenant_id, expected_amount_ngwee)
+SELECT DISTINCT p.tenant_id, 0::BIGINT
+FROM payments p
+WHERE p.category = 'deposit' AND p.status IN ('confirmed', 'reversed')
 ON CONFLICT (tenant_id) DO NOTHING;
 
 INSERT INTO deposit_transactions (deposit_id, transaction_type, amount_ngwee, effective_at, payment_id)

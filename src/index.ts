@@ -15,6 +15,8 @@ import {
   anonymizeTenant,
   beginInvoiceFiscalization,
   beginPaymentFiscalization,
+  deleteDraftCreditNote,
+  deleteDraftInvoice,
   deleteRoom,
   createRoom,
   createLandlordExpense,
@@ -25,6 +27,8 @@ import {
   createTenant,
   findActiveTenantByPhoneHash,
   generateMonthlyRentCharges,
+  getActiveTenantSessionVersion,
+  getAdminAuthState,
   getDb,
   getMonthlyCollections,
   getMonthlyExpenses,
@@ -48,6 +52,7 @@ import {
   listSmsTemplates,
   listTenantSuggestions,
   listTenantsWithBalances,
+  listZraFilingReminders,
   logManualPayment,
   reversePayment,
   reviewTenantSuggestion,
@@ -55,7 +60,9 @@ import {
   savePaymentFiscalization,
   failInvoiceFiscalization,
   failPaymentFiscalization,
+  recordFailedAdminLogin,
   recordFailedPinAttempt,
+  resetAdminAuthLock,
   resetPinLock,
   setTenantPinHash,
   updateLandlordProfile,
@@ -76,24 +83,129 @@ import type { Env, PaymentCategory, PaymentMethod } from './types';
 
 const ADMIN_COOKIE = 'bh_admin_session';
 const TENANT_COOKIE = 'bh_tenant_session';
+const DUMMY_PBKDF2_HASH =
+  'pbkdf2:100000:AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+const MAX_INT32_NGWEE = 2147483647;
+const MAX_BIGINT_NGWEE = 1_000_000_000_000;
+
+export class ValidationError extends Error {
+  constructor(
+    message: string,
+    public readonly status: 400 | 404 | 409 = 400
+  ) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
 
 const app = new Hono<{ Bindings: Env; Variables: { tenantId: string } }>();
 
-function zmwToNgwee(zmw: unknown): number {
+function phoneHashKey(env: Env): string {
+  return env.PHONE_HASH_KEY || env.ENCRYPTION_KEY;
+}
+
+function cookieOptions(reqUrl: string, maxAge?: number) {
+  const isHttps = new URL(reqUrl).protocol === 'https:';
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: 'Lax' as const,
+    path: '/',
+    ...(maxAge !== undefined ? { maxAge } : {}),
+  };
+}
+
+function zmwToNgwee(zmw: unknown, maxNgwee = MAX_BIGINT_NGWEE): number {
   const num = typeof zmw === 'number' ? zmw : Number(zmw);
   if (!Number.isFinite(num) || num <= 0) {
-    throw new Error('Amount must be greater than 0 ZMW');
+    throw new ValidationError('Amount must be greater than 0 ZMW');
   }
   const amountNgwee = Math.round(num * 100);
   if (amountNgwee < 1) {
-    throw new Error('Amount must be at least 0.01 ZMW');
+    throw new ValidationError('Amount must be at least 0.01 ZMW');
+  }
+  if (amountNgwee > maxNgwee) {
+    throw new ValidationError('Amount exceeds the supported limit');
   }
   return amountNgwee;
 }
 
-function formatError(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return 'Unexpected server error';
+function getPgErrorCode(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string') return direct;
+  const cause = (err as { cause?: { code?: unknown } }).cause;
+  if (cause && typeof cause.code === 'string') return cause.code;
+  return null;
+}
+
+function classifyError(
+  err: unknown,
+  fallback: string,
+  logContext: string
+): { message: string; status: 400 | 404 | 409 | 500 } {
+  if (err instanceof ValidationError) {
+    return { message: err.message, status: err.status };
+  }
+  if (err instanceof SyntaxError) {
+    return { message: 'Invalid JSON request body', status: 400 };
+  }
+  const pgCode = getPgErrorCode(err);
+  if (pgCode === 'P0001' && err instanceof Error) {
+    const conflict =
+      /already|cannot be (deleted|changed)|cannot reverse|only draft|requires? an issued|exceeds the refundable|not been fully credited|fiscalized|processing|full/i.test(
+        err.message
+      );
+    const notFound = /not found/i.test(err.message);
+    return {
+      message: err.message,
+      status: notFound ? 404 : conflict ? 409 : 400,
+    };
+  }
+  if (pgCode === '23505') {
+    return { message: 'A duplicate record already exists', status: 409 };
+  }
+  if (pgCode === '22P02') {
+    return { message: 'Invalid input format', status: 400 };
+  }
+  if (pgCode === '22003') {
+    return { message: 'Numeric value exceeds the supported range', status: 400 };
+  }
+  if (pgCode === '23503') {
+    return { message: 'Referenced record was not found', status: 400 };
+  }
+  if (pgCode === '23514') {
+    return { message: 'Input violates a required data rule', status: 400 };
+  }
+  if (
+    err instanceof Error &&
+    (err.message.startsWith('Enter a valid Zambian phone number') ||
+      err.message === 'Tenant not found or has been removed')
+  ) {
+    return {
+      message: err.message,
+      status: err.message.includes('not found') ? 404 : 400,
+    };
+  }
+  console.error(`${logContext}:`, err);
+  return { message: fallback, status: 500 };
+}
+
+function safeZraErrorMessage(err: unknown): string {
+  if (
+    err instanceof Error &&
+    /^(Complete the landlord|ZRA VSDC|VSDC )/.test(err.message)
+  ) {
+    return err.message;
+  }
+  return 'ZRA Smart Invoice fiscalization failed';
+}
+
+function isUuid(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  );
 }
 
 function isIsoDate(value: unknown): value is string {
@@ -184,39 +296,94 @@ async function buildZraReturn(sql: ReturnType<typeof getDb>, month: string) {
   };
 }
 
-function csvCell(value: string | number | boolean | null): string {
+export function csvCell(value: string | number | boolean | null): string {
   const text = value === null ? '' : String(value);
-  const safeText = /^[=+\-@]/.test(text) ? `'${text}` : text;
+  const safeText = /^(?:[\t\r\n ]*[=+\-@]|[\t\r\n])/.test(text) ? `'${text}` : text;
   return `"${safeText.replace(/"/g, '""')}"`;
 }
+
+// Baseline security headers for all responses
+app.use('*', async (c, next) => {
+  await next();
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  c.header(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
+  if (c.req.path.startsWith('/api/') && c.req.path !== '/api/health') {
+    c.header('Cache-Control', 'no-store');
+  }
+});
+
+// Same-origin CSRF check on cookie-authenticated API mutations
+app.use('/api/*', async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const fetchSite = c.req.header('Sec-Fetch-Site');
+    if (fetchSite && fetchSite.toLowerCase() === 'cross-site') {
+      return c.json({ error: 'Cross-origin request blocked' }, 403);
+    }
+    const origin = c.req.header('Origin');
+    if (origin) {
+      let expectedOrigin: string;
+      try {
+        expectedOrigin = new URL(c.req.url).origin;
+      } catch {
+        return c.json({ error: 'Invalid request origin' }, 403);
+      }
+      if (origin !== expectedOrigin) {
+        return c.json({ error: 'Cross-origin request blocked' }, 403);
+      }
+    }
+  }
+  return next();
+});
 
 // Health check
 app.get('/api/health', (c) => c.json({ ok: true }));
 
 // --- ADMIN AUTH ROUTES ---
 app.post('/api/auth/login', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { password?: string };
-  if (!body.password) {
-    return c.json({ error: 'Password is required' }, 400);
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { password?: unknown };
+    if (typeof body.password !== 'string' || body.password.length === 0) {
+      return c.json({ error: 'Password is required' }, 400);
+    }
+    if (body.password.length > 1024) {
+      return c.json({ error: 'Invalid password' }, 401);
+    }
+
+    const sql = getDb(c.env.DATABASE_URL);
+    const authState = await getAdminAuthState(sql);
+    if (authState.locked_until && new Date(authState.locked_until).getTime() > Date.now()) {
+      return c.json(
+        { error: 'Too many failed sign-in attempts. Try again in 15 minutes.' },
+        429
+      );
+    }
+
+    const ok = await verifyPassword(body.password, c.env.ADMIN_PASSWORD_HASH);
+    if (!ok) {
+      await recordFailedAdminLogin(sql);
+      console.warn('Failed admin login attempt');
+      return c.json({ error: 'Invalid password' }, 401);
+    }
+
+    await resetAdminAuthLock(sql);
+    const token = await createSessionToken(c.env.SESSION_SECRET, { role: 'admin' });
+    setCookie(c, ADMIN_COOKIE, token, cookieOptions(c.req.url, 60 * 60 * 24 * 7));
+    return c.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/auth/login failed:', err);
+    return c.json({ error: 'Unable to process sign-in right now' }, 500);
   }
-  const ok = await verifyPassword(body.password, c.env.ADMIN_PASSWORD_HASH);
-  if (!ok) {
-    return c.json({ error: 'Invalid password' }, 401);
-  }
-  const token = await createSessionToken(c.env.SESSION_SECRET, { role: 'admin' });
-  const isHttps = new URL(c.req.url).protocol === 'https:';
-  setCookie(c, ADMIN_COOKIE, token, {
-    httpOnly: true,
-    secure: isHttps,
-    sameSite: 'Lax',
-    path: '/',
-    maxAge: 60 * 60 * 24 * 7,
-  });
-  return c.json({ ok: true });
 });
 
 app.post('/api/auth/logout', (c) => {
-  deleteCookie(c, ADMIN_COOKIE, { path: '/' });
+  deleteCookie(c, ADMIN_COOKIE, cookieOptions(c.req.url));
   return c.json({ ok: true });
 });
 
@@ -229,18 +396,22 @@ app.get('/api/auth/me', async (c) => {
 // --- TENANT AUTH ROUTES ---
 app.post('/api/auth/tenant-login', async (c) => {
   try {
-    const body = (await c.req.json().catch(() => ({}))) as { phone?: string; pin?: string };
-    const normalizedPhone = normalizeZambianPhone(body.phone ?? '');
-    const pin = String(body.pin ?? '').trim();
+    const body = (await c.req.json().catch(() => ({}))) as { phone?: unknown; pin?: unknown };
+    if (typeof body.phone !== 'string') {
+      return c.json({ error: 'Enter a valid Zambian phone number (e.g. +260977123456 or 0977123456)' }, 400);
+    }
+    const normalizedPhone = normalizeZambianPhone(body.phone);
+    const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
     if (!/^\d{6}$/.test(pin)) {
       return c.json({ error: 'Enter your 6-digit PIN' }, 400);
     }
 
     const sql = getDb(c.env.DATABASE_URL);
-    const pHash = await hashPhone(normalizedPhone, c.env.ENCRYPTION_KEY);
+    const pHash = await hashPhone(normalizedPhone, phoneHashKey(c.env));
     const tenant = await findActiveTenantByPhoneHash(sql, pHash);
 
     if (!tenant || !tenant.pin_hash) {
+      await verifyPassword(pin, DUMMY_PBKDF2_HASH);
       return c.json({ error: 'Invalid phone number or PIN' }, 401);
     }
 
@@ -261,57 +432,70 @@ app.post('/api/auth/tenant-login', async (c) => {
     const token = await createSessionToken(c.env.SESSION_SECRET, {
       role: 'tenant',
       tenantId: tenant.id,
+      sv: Number(tenant.session_version),
     });
-    const isHttps = new URL(c.req.url).protocol === 'https:';
-    setCookie(c, TENANT_COOKIE, token, {
-      httpOnly: true,
-      secure: isHttps,
-      sameSite: 'Lax',
-      path: '/',
-      maxAge: 60 * 60 * 24 * 7,
-    });
+    setCookie(c, TENANT_COOKIE, token, cookieOptions(c.req.url, 60 * 60 * 24 * 7));
     return c.json({ ok: true });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to process sign-in right now', 'POST /api/auth/tenant-login failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/auth/tenant-logout', (c) => {
-  deleteCookie(c, TENANT_COOKIE, { path: '/' });
+  deleteCookie(c, TENANT_COOKIE, cookieOptions(c.req.url));
   return c.json({ ok: true });
 });
 
-app.get('/api/auth/tenant-me', async (c) => {
-  const token = getCookie(c, TENANT_COOKIE);
-  const session = token ? await verifySessionToken(token, c.env.SESSION_SECRET) : null;
-  if (session?.role === 'tenant') {
-    return c.json({ authenticated: true, tenantId: session.tenantId });
+async function resolveActiveTenantSession(env: Env, token: string | undefined): Promise<string | null> {
+  if (!token) return null;
+  const session = await verifySessionToken(token, env.SESSION_SECRET);
+  if (!session || session.role !== 'tenant' || typeof session.sv !== 'number' || !isUuid(session.tenantId)) {
+    return null;
   }
-  return c.json({ authenticated: false });
+  const currentVersion = await getActiveTenantSessionVersion(getDb(env.DATABASE_URL), session.tenantId);
+  if (currentVersion === null || currentVersion !== session.sv) {
+    return null;
+  }
+  return session.tenantId;
+}
+
+app.get('/api/auth/tenant-me', async (c) => {
+  try {
+    const tenantId = await resolveActiveTenantSession(c.env, getCookie(c, TENANT_COOKIE));
+    if (tenantId) {
+      return c.json({ authenticated: true, tenantId });
+    }
+    return c.json({ authenticated: false });
+  } catch (err) {
+    console.error('GET /api/auth/tenant-me failed:', err);
+    return c.json({ authenticated: false });
+  }
 });
 
 // Strict Role Guards:
-// 1. /api/tenant/* -> tenant session ONLY
+// 1. /api/tenant/* -> active, non-revoked tenant session ONLY
 // 2. All other protected /api/* -> admin session ONLY (tenants get 403)
 app.use('/api/*', async (c, next) => {
   if (
     c.req.path === '/api/health' ||
-    c.req.path.startsWith('/api/auth/') ||
-    c.req.path === '/api/webhooks/lenco'
+    c.req.path.startsWith('/api/auth/')
   ) {
     return next();
   }
 
   if (c.req.path.startsWith('/api/tenant/')) {
-    const tenantToken = getCookie(c, TENANT_COOKIE);
-    const tenantSession = tenantToken
-      ? await verifySessionToken(tenantToken, c.env.SESSION_SECRET)
-      : null;
-    if (!tenantSession || tenantSession.role !== 'tenant') {
-      return c.json({ error: 'Tenant sign-in required' }, 401);
+    try {
+      const tenantId = await resolveActiveTenantSession(c.env, getCookie(c, TENANT_COOKIE));
+      if (!tenantId) {
+        return c.json({ error: 'Tenant sign-in required' }, 401);
+      }
+      c.set('tenantId', tenantId);
+      return next();
+    } catch (err) {
+      console.error('Tenant session validation failed:', err);
+      return c.json({ error: 'Unable to verify session' }, 500);
     }
-    c.set('tenantId', tenantSession.tenantId);
-    return next();
   }
 
   const adminToken = getCookie(c, ADMIN_COOKIE);
@@ -340,7 +524,7 @@ app.get('/api/rooms', async (c) => {
     return c.json({ rooms });
   } catch (err) {
     console.error('GET /api/rooms failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to load rooms' }, 500);
   }
 });
 
@@ -358,11 +542,11 @@ app.post('/api/rooms', async (c) => {
     if (roomNumber.length > 80) return c.json({ error: 'Room number must be 80 characters or fewer' }, 400);
 
     const capacity = Number(body.capacity ?? 4);
-    if (!Number.isInteger(capacity) || capacity < 1) {
-      return c.json({ error: 'Capacity must be at least 1' }, 400);
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+      return c.json({ error: 'Capacity must be an integer between 1 and 100' }, 400);
     }
 
-    const monthlyRentNgwee = zmwToNgwee(body.monthlyRentZmw);
+    const monthlyRentNgwee = zmwToNgwee(body.monthlyRentZmw, MAX_INT32_NGWEE);
     const defaultDepositZmw = body.defaultDepositZmw === undefined
       ? 0
       : Number(body.defaultDepositZmw);
@@ -370,7 +554,7 @@ app.post('/api/rooms', async (c) => {
       return c.json({ error: 'Default deposit must be zero or a positive amount' }, 400);
     }
     const defaultDepositNgwee = defaultDepositZmw > 0
-      ? zmwToNgwee(defaultDepositZmw)
+      ? zmwToNgwee(defaultDepositZmw, MAX_INT32_NGWEE)
       : 0;
 
     const sql = getDb(c.env.DATABASE_URL);
@@ -386,7 +570,8 @@ app.post('/api/rooms', async (c) => {
     }
     return c.json({ room }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to save room', 'POST /api/rooms failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -407,7 +592,7 @@ app.delete('/api/rooms/:id', async (c) => {
     return c.json({ ok: true });
   } catch (err) {
     console.error('DELETE /api/rooms/:id failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to delete room' }, 500);
   }
 });
 
@@ -447,6 +632,7 @@ app.get('/api/tenants', async (c) => {
           rentBalanceNgwee,
           depositChargedNgwee: row.deposit_charged_ngwee,
           depositPaidNgwee: row.deposit_paid_ngwee,
+          depositHeldNgwee: row.deposit_held_ngwee,
           depositBalanceNgwee,
           totalBalanceNgwee: rentBalanceNgwee + depositBalanceNgwee,
         };
@@ -456,7 +642,7 @@ app.get('/api/tenants', async (c) => {
     return c.json({ tenants });
   } catch (err) {
     console.error('GET /api/tenants failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to load tenants' }, 500);
   }
 });
 
@@ -506,7 +692,7 @@ app.post('/api/tenants', async (c) => {
       return c.json({ error: 'Rent override must be zero or a positive amount' }, 400);
     }
     const rentOverrideNgwee = rentOverrideZmw && rentOverrideZmw > 0
-      ? zmwToNgwee(rentOverrideZmw)
+      ? zmwToNgwee(rentOverrideZmw, MAX_INT32_NGWEE)
       : null;
 
     const chargeDepositZmw = body.chargeDepositZmw === undefined
@@ -516,12 +702,12 @@ app.post('/api/tenants', async (c) => {
       return c.json({ error: 'Security deposit must be zero or a positive amount' }, 400);
     }
     const chargeDepositNgwee = chargeDepositZmw > 0
-      ? zmwToNgwee(chargeDepositZmw)
+      ? zmwToNgwee(chargeDepositZmw, MAX_INT32_NGWEE)
       : 0;
 
     const fullNameEnc = await encryptText(fullName, c.env.ENCRYPTION_KEY);
     const phoneEnc = await encryptText(normalizedPhone, c.env.ENCRYPTION_KEY);
-    const phoneHash = await hashPhone(normalizedPhone, c.env.ENCRYPTION_KEY);
+    const phoneHash = await hashPhone(normalizedPhone, phoneHashKey(c.env));
     const pinHash = await hashSecret(pin);
 
     const sql = getDb(c.env.DATABASE_URL);
@@ -540,13 +726,17 @@ app.post('/api/tenants', async (c) => {
 
     return c.json({ tenant, generatedPin: pin }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to save tenant', 'POST /api/tenants failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/tenants/:id/pin', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Active tenant not found' }, 404);
+    }
     const body = (await c.req.json().catch(() => ({}))) as { pin?: string };
     const pin = body.pin ? String(body.pin).trim() : generateRandomPin();
     if (!/^\d{6}$/.test(pin)) {
@@ -560,7 +750,8 @@ app.post('/api/tenants/:id/pin', async (c) => {
     }
     return c.json({ pin });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to reset tenant PIN', 'POST /api/tenants/:id/pin failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -568,6 +759,9 @@ app.post('/api/tenants/:id/pin', async (c) => {
 app.delete('/api/tenants/:id', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Tenant not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const updated = await anonymizeTenant(sql, id);
     if (!updated) {
@@ -575,17 +769,23 @@ app.delete('/api/tenants/:id', async (c) => {
     }
     return c.json({ ok: true });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to remove tenant', 'DELETE /api/tenants/:id failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.get('/api/tenants/:id/charges', async (c) => {
   try {
+    const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Tenant not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
-    const charges = await listChargesForTenant(sql, c.req.param('id'));
+    const charges = await listChargesForTenant(sql, id);
     return c.json({ charges });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to load tenant charges', 'GET /api/tenants/:id/charges failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -601,24 +801,33 @@ app.post('/api/charges/generate', async (c) => {
     const created = await generateMonthlyRentCharges(sql, month);
     return c.json({ month, createdCount: created.length });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to generate monthly rent charges', 'POST /api/charges/generate failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 // --- INVOICES & CREDIT NOTES ---
 app.get('/api/invoices', async (c) => {
   try {
+    const tenantId = c.req.query('tenantId');
+    if (tenantId && !isUuid(tenantId)) {
+      return c.json({ error: 'Invalid tenant filter' }, 400);
+    }
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listInvoices(sql, c.req.query('tenantId'));
-    const invoices = await Promise.all(rows.map(async (row) => ({
-      ...row,
-      tenantName: row.full_name_enc
-        ? await decryptText(row.full_name_enc as string, c.env.ENCRYPTION_KEY)
-        : 'Removed Tenant',
-    })));
-    return c.json({ invoices });
+    const { rows, hasMore } = await listInvoices(sql, tenantId || undefined, 200);
+    const invoices = await Promise.all(rows.map(async (row) => {
+      const { full_name_enc, ...rest } = row;
+      return {
+        ...rest,
+        tenantName: full_name_enc
+          ? await decryptText(full_name_enc as string, c.env.ENCRYPTION_KEY)
+          : 'Removed Tenant',
+      };
+    }));
+    return c.json({ invoices, hasMore });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    const res = classifyError(err, 'Unable to load invoices', 'GET /api/invoices failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -637,7 +846,8 @@ app.get('/api/zra/profile', async (c) => {
       },
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/zra/profile failed:', err);
+    return c.json({ error: 'Unable to load landlord profile' }, 500);
   }
 });
 
@@ -676,9 +886,49 @@ app.put('/api/zra/profile', async (c) => {
       fiscalizationMode: body.fiscalizationMode,
     });
     if (!profile) return c.json({ error: 'Landlord profile is not initialized' }, 500);
-    return c.json({ profile });
+    return c.json({
+      profile: {
+        legalName: profile.legal_name,
+        pacraRegNo: profile.pacra_reg_no,
+        tpin: profile.tpin,
+        fiscalizationEnabled: profile.zra_fiscalization_enabled,
+        fiscalizationMode: profile.zra_smart_invoice_mode,
+      },
+    });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to update landlord profile', 'PUT /api/zra/profile failed');
+    return c.json({ error: res.message }, res.status);
+  }
+});
+
+app.get('/api/zra/reminders', async (c) => {
+  try {
+    const rows = await listZraFilingReminders(getDb(c.env.DATABASE_URL));
+    const reminders = await Promise.all(rows.map(async (row) => ({
+      id: row.id,
+      returnMonth: row.return_month,
+      reminderDay: Number(row.reminder_day),
+      status: row.status,
+      message: await decryptText(String(row.message_enc), c.env.ENCRYPTION_KEY),
+      providerMessageId: row.provider_message_id,
+      errorText: row.error_text,
+      createdAt: row.created_at,
+      sentAt: row.sent_at,
+    })));
+    return c.json({ reminders });
+  } catch (err) {
+    console.error('GET /api/zra/reminders failed:', err);
+    return c.json({ error: 'Unable to load ZRA filing reminders' }, 500);
+  }
+});
+
+app.post('/api/zra/reminders/run', async (c) => {
+  try {
+    const result = await runZraFilingReminder(c.env);
+    return c.json({ result });
+  } catch (err) {
+    console.error('POST /api/zra/reminders/run failed:', err);
+    return c.json({ error: 'Unable to run ZRA filing reminder' }, 500);
   }
 });
 
@@ -690,7 +940,8 @@ app.get('/api/zra/returns', async (c) => {
     const report = await buildZraReturn(getDb(c.env.DATABASE_URL), month);
     return c.json({ report });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/zra/returns failed:', err);
+    return c.json({ error: 'Unable to load ZRA return' }, 500);
   }
 });
 
@@ -737,7 +988,8 @@ app.get('/api/zra/returns/:month/export', async (c) => {
       },
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/zra/returns/:month/export failed:', err);
+    return c.json({ error: 'Unable to export ZRA return' }, 500);
   }
 });
 
@@ -750,9 +1002,12 @@ app.post('/api/invoices', async (c) => {
       dueDate?: string;
       lines?: Array<{ lineType?: string; description?: string; amountZmw?: number }>;
     };
-    if (!body.tenantId) return c.json({ error: 'Select a tenant for this invoice' }, 400);
+    if (!isUuid(body.tenantId)) return c.json({ error: 'Select a valid tenant for this invoice' }, 400);
     if (!isIsoDate(body.periodStart) || !isIsoDate(body.periodEnd) || !isIsoDate(body.dueDate)) {
       return c.json({ error: 'Enter valid billing period and due dates' }, 400);
+    }
+    if (body.periodEnd < body.periodStart) {
+      return c.json({ error: 'Billing period end date cannot be earlier than start date' }, 400);
     }
     if (!Array.isArray(body.lines) || body.lines.length === 0 || body.lines.length > 50) {
       return c.json({ error: 'Add between 1 and 50 invoice lines' }, 400);
@@ -762,10 +1017,10 @@ app.post('/api/invoices', async (c) => {
     const lines = body.lines.map((line) => {
       const description = line.description?.trim();
       if (!line.lineType || !allowedLineTypes.includes(line.lineType)) {
-        throw new Error('Invoice line type is invalid');
+        throw new ValidationError('Invoice line type is invalid');
       }
       if (!description || description.length > 200) {
-        throw new Error('Invoice line descriptions must be 1-200 characters');
+        throw new ValidationError('Invoice line descriptions must be 1-200 characters');
       }
       return {
         lineType: line.lineType as 'rent' | 'commercial_addon' | 'other',
@@ -784,23 +1039,44 @@ app.post('/api/invoices', async (c) => {
     });
     return c.json({ invoice }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to create invoice draft', 'POST /api/invoices failed');
+    return c.json({ error: res.message }, res.status);
+  }
+});
+
+app.delete('/api/invoices/:id', async (c) => {
+  try {
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Invoice not found' }, 404);
+    const deleted = await deleteDraftInvoice(getDb(c.env.DATABASE_URL), id);
+    if (!deleted) return c.json({ error: 'Invoice not found' }, 404);
+    return c.json({ ok: true });
+  } catch (err) {
+    const res = classifyError(err, 'Unable to delete draft invoice', 'DELETE /api/invoices/:id failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/invoices/:id/issue', async (c) => {
   try {
-    const invoice = await issueInvoice(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Invoice not found' }, 404);
+    const invoice = await issueInvoice(getDb(c.env.DATABASE_URL), id);
     if (!invoice) return c.json({ error: 'Invoice not found' }, 404);
     return c.json({ invoice });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to issue invoice', 'POST /api/invoices/:id/issue failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/invoices/:id/fiscalize', async (c) => {
   const sql = getDb(c.env.DATABASE_URL);
   const invoiceId = c.req.param('id');
+  if (!isUuid(invoiceId)) {
+    return c.json({ error: 'Invoice not found' }, 404);
+  }
+  let claimed = false;
   try {
     const profileRow = await getLandlordProfile(sql);
     if (!profileRow) return c.json({ error: 'Landlord profile is not initialized' }, 500);
@@ -838,7 +1114,8 @@ app.post('/api/invoices/:id/fiscalize', async (c) => {
     if (profile.mode === 'mock') {
       return c.json({ result: await service.fiscalize(profile, document) });
     }
-    if (!(await beginInvoiceFiscalization(sql, invoiceId))) {
+    claimed = await beginInvoiceFiscalization(sql, invoiceId);
+    if (!claimed) {
       return c.json({ error: 'Invoice fiscalization is already in progress or unavailable' }, 409);
     }
 
@@ -849,17 +1126,27 @@ app.post('/api/invoices/:id/fiscalize', async (c) => {
     }
     return c.json({ result });
   } catch (err) {
-    try {
-      await failInvoiceFiscalization(sql, invoiceId);
-    } catch (saveErr) {
-      console.error('Could not mark invoice fiscalization as failed:', saveErr);
+    if (claimed) {
+      try {
+        await failInvoiceFiscalization(sql, invoiceId);
+      } catch (saveErr) {
+        console.error('Could not mark invoice fiscalization as failed:', saveErr);
+      }
+      console.error('POST /api/invoices/:id/fiscalize failed:', err);
+      return c.json({ error: safeZraErrorMessage(err) }, 502);
     }
-    return c.json({ error: formatError(err) }, 502);
+    if (err instanceof Error && err.message.startsWith('Complete the landlord')) {
+      return c.json({ error: err.message }, 400);
+    }
+    const res = classifyError(err, 'Unable to fiscalize invoice', 'POST /api/invoices/:id/fiscalize failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/invoices/:id/credit-notes', async (c) => {
   try {
+    const invoiceId = c.req.param('id');
+    if (!isUuid(invoiceId)) return c.json({ error: 'Invoice not found' }, 404);
     const body = (await c.req.json()) as {
       amountZmw?: number;
       vatAmountZmw?: number;
@@ -870,7 +1157,7 @@ app.post('/api/invoices/:id/credit-notes', async (c) => {
       return c.json({ error: 'Enter a credit note reason of 1-500 characters' }, 400);
     }
     const vatAmountZmw = body.vatAmountZmw === undefined ? 0 : Number(body.vatAmountZmw);
-    if (!Number.isFinite(vatAmountZmw) || vatAmountZmw < 0) {
+    if (!Number.isFinite(vatAmountZmw) || vatAmountZmw < 0 || Math.round(vatAmountZmw * 100) > MAX_BIGINT_NGWEE) {
       return c.json({ error: 'VAT credit must be zero or a positive amount' }, 400);
     }
     const creditNote = await createCreditNoteDraft(getDb(c.env.DATABASE_URL), {
@@ -879,19 +1166,40 @@ app.post('/api/invoices/:id/credit-notes', async (c) => {
       vatAmountNgwee: Math.round(vatAmountZmw * 100),
       reason,
     });
+    if (!creditNote) {
+      return c.json({ error: 'Credit notes require an issued invoice that has not been fully credited' }, 409);
+    }
     return c.json({ creditNote }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to create credit note draft', 'POST /api/invoices/:id/credit-notes failed');
+    return c.json({ error: res.message }, res.status);
+  }
+});
+
+app.delete('/api/credit-notes/:id', async (c) => {
+  try {
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Credit note not found' }, 404);
+    const result = await deleteDraftCreditNote(getDb(c.env.DATABASE_URL), id);
+    if (result === 'not_found') return c.json({ error: 'Credit note not found' }, 404);
+    if (result === 'issued') return c.json({ error: 'Issued credit notes cannot be deleted' }, 409);
+    return c.json({ ok: true });
+  } catch (err) {
+    const res = classifyError(err, 'Unable to delete draft credit note', 'DELETE /api/credit-notes/:id failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/credit-notes/:id/issue', async (c) => {
   try {
-    const creditNote = await issueCreditNote(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Credit note not found' }, 404);
+    const creditNote = await issueCreditNote(getDb(c.env.DATABASE_URL), id);
     if (!creditNote) return c.json({ error: 'Credit note not found' }, 404);
     return c.json({ creditNote });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to issue credit note', 'POST /api/credit-notes/:id/issue failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -899,7 +1207,7 @@ app.post('/api/credit-notes/:id/issue', async (c) => {
 app.get('/api/payments', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listPayments(sql, 50);
+    const { rows, hasMore } = await listPayments(sql, 50);
     const payments = await Promise.all(
       rows.map(async (row) => {
         const tenantName = row.full_name_enc
@@ -912,6 +1220,7 @@ app.get('/api/payments', async (c) => {
           roomNumber: row.room_number,
           category: row.category,
           paidAt: row.paid_at,
+          paidDate: row.paid_date_local,
           amountNgwee: row.amount_ngwee,
           method: row.method,
           reference: row.reference,
@@ -919,21 +1228,26 @@ app.get('/api/payments', async (c) => {
           status: row.status,
           receiptNumber: row.receipt_number,
           notes: row.notes,
+          zraFiscalized: Boolean(row.zra_fiscalized),
+          zraFiscalizationStatus: row.zra_fiscalization_status,
           ytdRentAfterNgwee: Math.round(Number(row.ytd_rent_after_zmw || 0) * 100),
           taxWithheldNgwee: Math.round(Number(row.tax_withheld_for_zra_zmw || 0) * 100),
           netLandlordCashNgwee: Math.round(Number(row.net_landlord_cash_zmw || 0) * 100),
         };
       })
     );
-    return c.json({ payments });
+    return c.json({ payments, hasMore });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/payments failed:', err);
+    return c.json({ error: 'Unable to load payments' }, 500);
   }
 });
 
 app.post('/api/payments/:id/reverse', async (c) => {
   try {
-    const result = await reversePayment(getDb(c.env.DATABASE_URL), c.req.param('id'));
+    const id = c.req.param('id');
+    if (!isUuid(id)) return c.json({ error: 'Payment not found' }, 404);
+    const result = await reversePayment(getDb(c.env.DATABASE_URL), id);
     if (result === 'not_found') return c.json({ error: 'Payment not found' }, 404);
     if (result === 'already_reversed') return c.json({ error: 'Payment is already reversed' }, 409);
     if (result === 'fiscalized') {
@@ -951,7 +1265,8 @@ app.post('/api/payments/:id/reverse', async (c) => {
     }
     return c.json({ ok: true, status: 'reversed' });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to reverse payment', 'POST /api/payments/:id/reverse failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -967,7 +1282,7 @@ app.post('/api/payments', async (c) => {
       notes?: string;
     };
 
-    if (!body.tenantId) return c.json({ error: 'Select a tenant' }, 400);
+    if (!isUuid(body.tenantId)) return c.json({ error: 'Select a valid tenant' }, 400);
     if (!body.category || !['rent', 'deposit'].includes(body.category)) {
       return c.json({ error: 'Select rent or security deposit' }, 400);
     }
@@ -980,60 +1295,83 @@ app.post('/api/payments', async (c) => {
       return c.json({ error: 'Enter a valid payment date in YYYY-MM-DD format' }, 400);
     }
 
-    const amountNgwee = zmwToNgwee(body.amountZmw);
-    if (amountNgwee > 2147483647) {
-      return c.json({ error: 'Amount exceeds the supported payment limit' }, 400);
-    }
+    const amountNgwee = zmwToNgwee(body.amountZmw, MAX_INT32_NGWEE);
     const reference = body.reference?.trim() || null;
+    if (reference && reference.length > 120) {
+      return c.json({ error: 'Reference must be 120 characters or fewer' }, 400);
+    }
     if ((method === 'mtn' || method === 'airtel') && !reference) {
       return c.json({ error: 'Enter the MTN or Airtel transaction reference' }, 400);
     }
+    const notes = body.notes?.trim() || null;
+    if (notes && notes.length > 500) {
+      return c.json({ error: 'Notes must be 500 characters or fewer' }, 400);
+    }
+    const rawIdempotencyKey = c.req.header('Idempotency-Key')?.trim() || null;
+    if (rawIdempotencyKey && rawIdempotencyKey.length > 128) {
+      return c.json({ error: 'Idempotency-Key header must be 128 characters or fewer' }, 400);
+    }
 
     const sql = getDb(c.env.DATABASE_URL);
-    const payment = await logManualPayment(sql, {
+    const { payment, duplicate, conflict } = await logManualPayment(sql, {
       tenantId: body.tenantId,
       category,
       amountNgwee,
       method,
       reference,
       paidAt: body.paidAt || null,
-      notes: body.notes?.trim() || null,
+      notes,
+      idempotencyKey: rawIdempotencyKey,
     });
-
-    // Notify admin via SMS (never fails the payment if SMS fails)
-    try {
-      const tenantName = payment.full_name_enc
-        ? await decryptText(payment.full_name_enc as string, c.env.ENCRYPTION_KEY)
-        : 'Tenant';
-      await notifyAdminPaymentLogged(c.env, {
-        paymentId: payment.id as string,
-        tenantId: body.tenantId,
-        tenantName,
-        roomNumber: (payment.room_number as string | null) ?? null,
-        amountNgwee,
-        method,
-        receiptNumber: payment.receipt_number as string,
-      });
-    } catch (err) {
-      console.error('Payment was recorded, but the admin SMS notification failed:', err);
+    if (conflict || !payment) {
+      return c.json({ error: 'Idempotency key was already used for a different payment' }, 409);
     }
 
+    // Notify admin via SMS only when a new payment was created (never fails the payment if SMS fails)
+    if (!duplicate) {
+      try {
+        const tenantName = payment.full_name_enc
+          ? await decryptText(payment.full_name_enc as string, c.env.ENCRYPTION_KEY)
+          : 'Tenant';
+        await notifyAdminPaymentLogged(c.env, {
+          paymentId: payment.id as string,
+          tenantId: body.tenantId,
+          tenantName,
+          roomNumber: (payment.room_number as string | null) ?? null,
+          amountNgwee,
+          method,
+          receiptNumber: payment.receipt_number as string,
+        });
+      } catch (err) {
+        console.error('Payment was recorded, but the admin SMS notification failed:', err);
+      }
+    }
+
+    const { full_name_enc: _unusedFullNameEnc, paid_date_local, ...safePayment } = payment;
     return c.json({
       payment: {
-        ...payment,
+        ...safePayment,
+        paidDate: paid_date_local,
+        zraFiscalized: Boolean(payment.zra_fiscalized),
+        zraFiscalizationStatus: payment.zra_fiscalization_status,
         ytdRentAfterNgwee: Math.round(Number(payment.ytd_rent_after_zmw || 0) * 100),
         taxWithheldNgwee: Math.round(Number(payment.tax_withheld_for_zra_zmw || 0) * 100),
         netLandlordCashNgwee: Math.round(Number(payment.net_landlord_cash_zmw || 0) * 100),
       },
-    }, 201);
+      ...(duplicate ? { duplicate: true } : {}),
+    }, duplicate ? 200 : 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to save payment', 'POST /api/payments failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.get('/api/payments/:id/receipt', async (c) => {
   try {
     const id = c.req.param('id');
+    if (!isUuid(id)) {
+      return c.json({ error: 'Receipt not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const row = await getPaymentReceiptById(sql, id);
     if (!row) {
@@ -1072,6 +1410,7 @@ app.get('/api/payments/:id/receipt', async (c) => {
         roomNumber: row.room_number,
         rentBalanceNgwee,
         depositBalanceNgwee,
+        depositHeldNgwee: row.deposit_held_ngwee,
         totalBalanceNgwee: rentBalanceNgwee + depositBalanceNgwee,
         fiscalization: fiscalizationPayload({
           sdc_id: row.sdc_id,
@@ -1084,13 +1423,18 @@ app.get('/api/payments/:id/receipt', async (c) => {
       },
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to load receipt', 'GET /api/payments/:id/receipt failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/payments/:id/fiscalize', async (c) => {
   const sql = getDb(c.env.DATABASE_URL);
   const paymentId = c.req.param('id');
+  if (!isUuid(paymentId)) {
+    return c.json({ error: 'Receipt not found' }, 404);
+  }
+  let claimed = false;
   try {
     const profileRow = await getLandlordProfile(sql);
     if (!profileRow) return c.json({ error: 'Landlord profile is not initialized' }, 500);
@@ -1129,7 +1473,8 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
     if (profile.mode === 'mock') {
       return c.json({ result: await service.fiscalize(profile, document) });
     }
-    if (!(await beginPaymentFiscalization(sql, paymentId))) {
+    claimed = await beginPaymentFiscalization(sql, paymentId);
+    if (!claimed) {
       return c.json({ error: 'Receipt fiscalization is already in progress or unavailable' }, 409);
     }
 
@@ -1140,12 +1485,20 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
     }
     return c.json({ result });
   } catch (err) {
-    try {
-      await failPaymentFiscalization(sql, paymentId);
-    } catch (saveErr) {
-      console.error('Could not mark receipt fiscalization as failed:', saveErr);
+    if (claimed) {
+      try {
+        await failPaymentFiscalization(sql, paymentId);
+      } catch (saveErr) {
+        console.error('Could not mark receipt fiscalization as failed:', saveErr);
+      }
+      console.error('POST /api/payments/:id/fiscalize failed:', err);
+      return c.json({ error: safeZraErrorMessage(err) }, 502);
     }
-    return c.json({ error: formatError(err) }, 502);
+    if (err instanceof Error && err.message.startsWith('Complete the landlord')) {
+      return c.json({ error: err.message }, 400);
+    }
+    const res = classifyError(err, 'Unable to fiscalize receipt', 'POST /api/payments/:id/fiscalize failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -1153,10 +1506,11 @@ app.post('/api/payments/:id/fiscalize', async (c) => {
 app.get('/api/expenses', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const expenses = await listLandlordExpenses(sql);
-    return c.json({ expenses });
+    const { rows: expenses, hasMore } = await listLandlordExpenses(sql, 100);
+    return c.json({ expenses, hasMore });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/expenses failed:', err);
+    return c.json({ error: 'Unable to load expenses' }, 500);
   }
 });
 
@@ -1186,12 +1540,15 @@ app.post('/api/expenses', async (c) => {
     });
     return c.json({ expense }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to record expense', 'POST /api/expenses failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.post('/api/deposits/:tenantId/adjustments', async (c) => {
   try {
+    const tenantId = c.req.param('tenantId');
+    if (!isUuid(tenantId)) return c.json({ error: 'Tenant not found' }, 404);
     const body = (await c.req.json()) as {
       transactionType?: string;
       amountZmw?: number;
@@ -1218,22 +1575,28 @@ app.post('/api/deposits/:tenantId/adjustments', async (c) => {
     });
     return c.json({ adjustment }, 201);
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to record deposit adjustment', 'POST /api/deposits/:id/adjustments failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.get('/api/deposits', async (c) => {
   try {
     const rows = await listDepositLedgers(getDb(c.env.DATABASE_URL));
-    const deposits = await Promise.all(rows.map(async (row) => ({
-      ...row,
-      tenantName: row.full_name_enc
-        ? await decryptText(row.full_name_enc as string, c.env.ENCRYPTION_KEY)
-        : 'Removed Tenant',
-    })));
+    const deposits = await Promise.all(rows.map(async (row) => {
+      const { full_name_enc, ...rest } = row;
+      return {
+        ...rest,
+        tenantName: full_name_enc
+          ? await decryptText(full_name_enc as string, c.env.ENCRYPTION_KEY)
+          : 'Removed Tenant',
+      };
+    }));
+    deposits.sort((a, b) => a.tenantName.localeCompare(b.tenantName));
     return c.json({ deposits });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/deposits failed:', err);
+    return c.json({ error: 'Unable to load deposits' }, 500);
   }
 });
 
@@ -1390,8 +1753,8 @@ app.get('/api/dashboard', async (c) => {
       tenants,
     });
   } catch (err) {
-    console.error('POST /api/sms/run-reminders failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/dashboard failed:', err);
+    return c.json({ error: 'Unable to load dashboard' }, 500);
   }
 });
 
@@ -1406,7 +1769,8 @@ app.get('/api/sms/templates', async (c) => {
       templates,
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/sms/templates failed:', err);
+    return c.json({ error: 'Unable to load SMS templates' }, 500);
   }
 });
 
@@ -1418,13 +1782,24 @@ app.put('/api/sms/templates/:key', async (c) => {
       daysOffset?: number;
       isEnabled?: boolean;
     };
-    const bodyTemplate = (body.bodyTemplate ?? '').trim();
+    const bodyTemplate = typeof body.bodyTemplate === 'string' ? body.bodyTemplate.trim() : '';
     if (!bodyTemplate) {
       return c.json({ error: 'Message text cannot be empty' }, 400);
     }
+    if (bodyTemplate.length > 1000) {
+      return c.json({ error: 'Message text cannot exceed 1000 characters' }, 400);
+    }
     const daysOffset = Number(body.daysOffset ?? 0);
-    if (!Number.isInteger(daysOffset) || daysOffset < 0 || daysOffset > 30) {
-      return c.json({ error: 'Days offset must be between 0 and 30' }, 400);
+    if (key === 'before_due' || key === 'overdue') {
+      if (!Number.isInteger(daysOffset) || daysOffset < 1 || daysOffset > 30) {
+        return c.json({ error: 'Days offset must be between 1 and 30 for this template' }, 400);
+      }
+    } else if (key === 'on_due' || key === 'payment_logged') {
+      if (daysOffset !== 0) {
+        return c.json({ error: 'Days offset must be 0 for this template' }, 400);
+      }
+    } else {
+      return c.json({ error: 'Template not found' }, 404);
     }
     const sql = getDb(c.env.DATABASE_URL);
     const updated = await updateSmsTemplate(sql, key, {
@@ -1435,14 +1810,15 @@ app.put('/api/sms/templates/:key', async (c) => {
     if (!updated) return c.json({ error: 'Template not found' }, 404);
     return c.json({ template: updated });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to update SMS template', 'PUT /api/sms/templates/:key failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
 app.get('/api/sms/logs', async (c) => {
   try {
     const sql = getDb(c.env.DATABASE_URL);
-    const rows = await listSmsLogs(sql, 40);
+    const { rows, hasMore } = await listSmsLogs(sql, 40);
     const logs = await Promise.all(
       rows.map(async (row) => {
         const message = await decryptText(row.message_enc as string, c.env.ENCRYPTION_KEY);
@@ -1465,9 +1841,10 @@ app.get('/api/sms/logs', async (c) => {
       })
     );
 
-    return c.json({ logs });
+    return c.json({ logs, hasMore });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/sms/logs failed:', err);
+    return c.json({ error: 'Unable to load SMS logs' }, 500);
   }
 });
 
@@ -1476,8 +1853,8 @@ app.post('/api/sms/run-reminders', async (c) => {
     const summary = await runScheduledReminders(c.env);
     return c.json({ summary });
   } catch (err) {
-    console.error('GET /api/dashboard failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    console.error('POST /api/sms/run-reminders failed:', err);
+    return c.json({ error: 'Unable to run SMS reminders' }, 500);
   }
 });
 
@@ -1520,8 +1897,10 @@ app.get('/api/tenant/me', async (c) => {
         dueDay: row.due_day,
         monthlyRentNgwee: row.rent_override_ngwee ?? row.room_rent_ngwee ?? 0,
         moveInDate: row.move_in_date,
+        depositHeldNgwee: row.deposit_held_ngwee,
         ...computed,
       },
+      hasMorePayments: data.hasMorePayments,
       payments: data.payments.map((p) => ({
         id: p.id,
         category: p.category,
@@ -1536,7 +1915,8 @@ app.get('/api/tenant/me', async (c) => {
       })),
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 500);
+    console.error('GET /api/tenant/me failed:', err);
+    return c.json({ error: 'Unable to load tenant profile' }, 500);
   }
 });
 
@@ -1583,7 +1963,7 @@ app.post('/api/tenant/me/suggestions', async (c) => {
     return c.json({ suggestion: { id: suggestion.id, createdAt: suggestion.created_at } }, 201);
   } catch (err) {
     console.error('POST /api/tenant/me/suggestions failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to submit suggestion' }, 500);
   }
 });
 
@@ -1591,6 +1971,9 @@ app.get('/api/tenant/me/receipts/:id', async (c) => {
   try {
     const tenantId = c.get('tenantId');
     const paymentId = c.req.param('id');
+    if (!isUuid(paymentId)) {
+      return c.json({ error: 'Receipt not found' }, 404);
+    }
     const sql = getDb(c.env.DATABASE_URL);
     const row = await getTenantReceiptById(sql, tenantId, paymentId);
     if (!row) {
@@ -1633,7 +2016,8 @@ app.get('/api/tenant/me/receipts/:id', async (c) => {
       },
     });
   } catch (err) {
-    return c.json({ error: formatError(err) }, 400);
+    const res = classifyError(err, 'Unable to load receipt', 'GET /api/tenant/me/receipts/:id failed');
+    return c.json({ error: res.message }, res.status);
   }
 });
 
@@ -1655,13 +2039,13 @@ app.get('/api/suggestions', async (c) => {
     return c.json({ suggestions });
   } catch (err) {
     console.error('GET /api/suggestions failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to load suggestions' }, 500);
   }
 });
 
 app.post('/api/suggestions/:id/review', async (c) => {
   const suggestionId = c.req.param('id');
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(suggestionId)) {
+  if (!isUuid(suggestionId)) {
     return c.json({ error: 'Suggestion not found' }, 404);
   }
   try {
@@ -1670,12 +2054,15 @@ app.post('/api/suggestions/:id/review', async (c) => {
     return c.json({ ok: true });
   } catch (err) {
     console.error('POST /api/suggestions/:id/review failed:', err);
-    return c.json({ error: formatError(err) }, 500);
+    return c.json({ error: 'Unable to update suggestion' }, 500);
   }
 });
 
-// Step 5 (LATER): Automatic mobile money webhook endpoint will plug in here:
-// app.post('/api/webhooks/lenco', async (c) => { ... verify signature, match phone_hash or reference, insert confirmed payment with provider='lenco' and external_id ... });
+// Return JSON 404 for unknown API paths instead of falling through to static assets
+app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));
+
+// Step 5 (LATER): Automatic mobile money webhook endpoint will plug in here with signature verification:
+// app.post('/api/webhooks/lenco', async (c) => { ... });
 
 app.get('/tenant', (c) => {
   return c.env.ASSETS.fetch(new Request(new URL('/tenant.html', c.req.url), c.req.raw));

@@ -10,6 +10,7 @@ export interface RentChargeItem {
 export interface ComputedTenantStatus {
   status: TenantRentStatus;
   daysOverdue: number;
+  dueToday: boolean;
   oldestUnpaidDueDate: string | null;
   rentBalanceNgwee: number;
   depositBalanceNgwee: number;
@@ -57,6 +58,7 @@ export function computeTenantRentStatus(
     return {
       status: 'paid',
       daysOverdue: 0,
+      dueToday: false,
       oldestUnpaidDueDate: null,
       rentBalanceNgwee,
       depositBalanceNgwee,
@@ -84,6 +86,7 @@ export function computeTenantRentStatus(
     return {
       status: 'paid',
       daysOverdue: 0,
+      dueToday: false,
       oldestUnpaidDueDate: null,
       rentBalanceNgwee,
       depositBalanceNgwee,
@@ -93,11 +96,12 @@ export function computeTenantRentStatus(
 
   const daysPastDue = diffDaysIso(todayIso, oldestUnpaid.dueDate);
 
-  if (daysPastDue < 0) {
-    // Charge is not due yet (before due_day of the month)
+  if (daysPastDue <= 0) {
+    // Charge is not overdue yet (either before or on its due_day)
     return {
       status: oldestUnpaid.covered > 0 ? 'partial' : 'upcoming',
       daysOverdue: 0,
+      dueToday: daysPastDue === 0,
       oldestUnpaidDueDate: oldestUnpaid.dueDate,
       rentBalanceNgwee,
       depositBalanceNgwee,
@@ -108,6 +112,7 @@ export function computeTenantRentStatus(
   return {
     status: oldestUnpaid.covered > 0 ? 'partial' : 'overdue',
     daysOverdue: daysPastDue,
+    dueToday: false,
     oldestUnpaidDueDate: oldestUnpaid.dueDate,
     rentBalanceNgwee,
     depositBalanceNgwee,

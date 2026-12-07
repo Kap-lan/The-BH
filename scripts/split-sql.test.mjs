@@ -32,3 +32,21 @@ test('splits the complete schema into statements without losing function bodies'
 test('rejects unterminated quoted SQL', () => {
   assert.throws(() => splitSqlStatements("SELECT 'unfinished"), /Unterminated/);
 });
+
+test('treats backslash as literal in standard strings and escape only in E-strings', () => {
+  const std = splitSqlStatements("SELECT 'C:\\path\\'; SELECT 2;");
+  assert.equal(std.length, 2);
+  assert.equal(std[0], "SELECT 'C:\\path\\'");
+  assert.equal(std[1], 'SELECT 2');
+
+  const escaped = splitSqlStatements("SELECT E'it\\'s; fine'; SELECT e'end\\\\'; SELECT 3;");
+  assert.equal(escaped.length, 3);
+  assert.equal(escaped[0], "SELECT E'it\\'s; fine'");
+  assert.equal(escaped[1], "SELECT e'end\\\\'");
+  assert.equal(escaped[2], 'SELECT 3');
+
+  // Identifier ending in 'e' followed by string must NOT activate escape mode
+  const ident = splitSqlStatements("SELECT * FROM t WHERE name='foo\\'; SELECT 4;");
+  assert.equal(ident.length, 2);
+  assert.equal(ident[1], 'SELECT 4');
+});

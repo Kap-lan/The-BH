@@ -28,6 +28,9 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 async function importAesKey(base64Key: string): Promise<CryptoKey> {
+  if (typeof base64Key !== 'string' || base64Key.length === 0) {
+    throw new Error('ENCRYPTION_KEY must be configured');
+  }
   const raw = fromBase64(base64Key);
   if (raw.length !== 32) {
     throw new Error('ENCRYPTION_KEY must decode to 32 bytes');
@@ -39,7 +42,13 @@ async function importAesKey(base64Key: string): Promise<CryptoKey> {
 }
 
 async function importHmacKey(base64Key: string): Promise<CryptoKey> {
+  if (typeof base64Key !== 'string' || base64Key.length === 0) {
+    throw new Error('HMAC key must be configured');
+  }
   const raw = fromBase64(base64Key);
+  if (raw.length < 32) {
+    throw new Error('HMAC key must decode to at least 32 bytes');
+  }
   return crypto.subtle.importKey(
     'raw',
     raw,
@@ -120,15 +129,36 @@ export function generateRandomPin(): string {
   return String(num);
 }
 
+const MIN_PBKDF2_ITERATIONS = 10000;
+const MAX_PBKDF2_ITERATIONS = 600000;
+const EXPECTED_HASH_BYTES = 32;
+const MIN_SALT_BYTES = 16;
+
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') {
+    return false;
+  }
   const parts = storedHash.split(':');
   if (parts.length !== 4 || parts[0] !== 'pbkdf2') {
     return false;
   }
   const iterations = Number(parts[1]);
-  const salt = fromBase64(parts[2]);
-  const expected = fromBase64(parts[3]);
-  if (!Number.isFinite(iterations) || iterations < 10000) {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < MIN_PBKDF2_ITERATIONS ||
+    iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    return false;
+  }
+  let salt: Uint8Array;
+  let expected: Uint8Array;
+  try {
+    salt = fromBase64(parts[2]);
+    expected = fromBase64(parts[3]);
+  } catch {
+    return false;
+  }
+  if (salt.length < MIN_SALT_BYTES || expected.length !== EXPECTED_HASH_BYTES) {
     return false;
   }
   const baseKey = await crypto.subtle.importKey(
@@ -148,11 +178,11 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 
 export type SessionPayload =
   | { role: 'admin'; exp: number }
-  | { role: 'tenant'; tenantId: string; exp: number };
+  | { role: 'tenant'; tenantId: string; sv?: number; exp: number };
 
 export async function createSessionToken(
   secret: string,
-  claims: { role: 'admin' } | { role: 'tenant'; tenantId: string } = { role: 'admin' },
+  claims: { role: 'admin' } | { role: 'tenant'; tenantId: string; sv: number } = { role: 'admin' },
   ttlSeconds = 60 * 60 * 24 * 7
 ): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
@@ -166,6 +196,7 @@ export async function verifySessionToken(
   token: string,
   secret: string
 ): Promise<SessionPayload | null> {
+  if (typeof token !== 'string') return null;
   const dot = token.indexOf('.');
   if (dot <= 0) return null;
   const payload = token.slice(0, dot);
@@ -179,13 +210,15 @@ export async function verifySessionToken(
       role?: string;
       sub?: string;
       tenantId?: string;
+      sv?: unknown;
       exp?: number;
     };
     if (typeof data.exp !== 'number' || data.exp <= Math.floor(Date.now() / 1000)) {
       return null;
     }
     if (data.role === 'tenant' && typeof data.tenantId === 'string' && data.tenantId) {
-      return { role: 'tenant', tenantId: data.tenantId, exp: data.exp };
+      const sv = typeof data.sv === 'number' && Number.isInteger(data.sv) ? data.sv : undefined;
+      return { role: 'tenant', tenantId: data.tenantId, sv, exp: data.exp };
     }
     if (data.role === 'admin' || data.sub === 'admin') {
       return { role: 'admin', exp: data.exp };

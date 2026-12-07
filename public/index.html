@@ -107,6 +107,7 @@
             <button type="button" class="filter-btn active" data-status-filter="all">All</button>
             <button type="button" class="filter-btn" data-status-filter="overdue">Overdue</button>
             <button type="button" class="filter-btn" data-status-filter="partial">Partial</button>
+            <button type="button" class="filter-btn" data-status-filter="upcoming">Upcoming</button>
             <button type="button" class="filter-btn" data-status-filter="paid">Paid</button>
           </div>
           <div id="dashTenantsList" class="list"></div>
@@ -128,13 +129,13 @@
               </label>
               <label>
                 <span>Beds (Capacity)</span>
-                <input id="roomCapacity" type="number" min="1" value="4" required />
+                <input id="roomCapacity" type="number" min="1" max="100" value="4" required />
               </label>
             </div>
             <div class="row-2">
               <label>
                 <span>Rent / Bed (ZMW)</span>
-                <input id="roomRent" type="number" min="1" step="0.01" placeholder="850" required />
+                <input id="roomRent" type="number" min="0.01" step="0.01" placeholder="850" required />
               </label>
               <label>
                 <span>Deposit (ZMW)</span>
@@ -172,7 +173,7 @@
               </label>
               <label>
                 <span>Amount (ZMW)</span>
-                <input id="payAmount" type="number" step="0.01" min="1" inputmode="decimal" placeholder="e.g. 800" required />
+                <input id="payAmount" type="number" step="0.01" min="0.01" inputmode="decimal" placeholder="e.g. 800" required />
               </label>
             </div>
 
@@ -289,6 +290,7 @@
             <button id="refreshPaymentsBtn" type="button" class="btn-small">Refresh</button>
           </div>
           <div id="paymentsList" class="list"></div>
+          <p id="paymentsMoreNote" class="has-more-note hidden">Showing the latest 50 payments. Older records remain stored in the database.</p>
         </div>
       </section>
 
@@ -321,6 +323,7 @@
             <button type="submit" class="btn-primary">Record Expense</button>
           </form>
           <div id="expensesList" class="list"></div>
+          <p id="expensesMoreNote" class="has-more-note hidden">Showing the latest 100 expenses. Older records remain stored in the database.</p>
           <div class="panel-head"><h2>Security deposit ledger adjustment</h2></div>
           <p class="muted">Refunds and forfeitures reduce the refundable balance. Only forfeitures applied to rent count as taxable rent income.</p>
           <form id="depositAdjustmentForm" class="form-grid">
@@ -381,6 +384,7 @@
         <div class="panel">
           <div class="panel-head"><h2>Invoice history</h2></div>
           <div id="invoicesList" class="list"></div>
+          <p id="invoicesMoreNote" class="has-more-note hidden">Showing the latest 200 invoices. Older records remain stored in the database.</p>
         </div>
         <div class="panel">
           <div class="panel-head"><h2>Record a credit note</h2></div>
@@ -445,6 +449,15 @@
             <button type="submit" class="btn-primary">Save ZRA profile</button>
           </form>
         </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Filing reminder log</h2>
+            <button id="zraRunReminderBtn" type="button" class="btn-small">Check / Retry Reminder</button>
+          </div>
+          <p class="muted">Automated reminders run on the 1st, 10th, and 13th of each month. Failed sends can be retried here.</p>
+          <div id="zraRemindersList" class="list"></div>
+        </div>
       </section>
 
       <!-- TAB 8: SMS REMINDERS & ALERTS -->
@@ -475,10 +488,24 @@
         <div class="panel">
           <h2>Recent SMS Log</h2>
           <div id="smsLogsList" class="list"></div>
+          <p id="smsLogsMoreNote" class="has-more-note hidden">Showing the latest 40 SMS entries. Older logs remain stored in the database.</p>
         </div>
       </section>
     </section>
   </main>
+
+  <!-- PERSISTENT PIN MODAL -->
+  <div id="pinModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+    <div class="modal-sheet">
+      <h3 id="pinModalTitle">Tenant Portal PIN</h3>
+      <p id="pinModalBody" class="muted"></p>
+      <div id="pinModalCode" class="pin-dialog-code"></div>
+      <div class="receipt-actions">
+        <button id="pinCopyBtn" type="button" class="btn-primary">Copy PIN</button>
+        <button id="pinCloseBtn" type="button" class="btn-secondary">Done</button>
+      </div>
+    </div>
+  </div>
 
   <!-- RECEIPT MODAL -->
   <div id="receiptModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="receiptTitle">

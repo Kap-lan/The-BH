@@ -1,6 +1,7 @@
 export interface Env {
   DATABASE_URL: string;
   ENCRYPTION_KEY: string;
+  PHONE_HASH_KEY?: string;
   SESSION_SECRET: string;
   ADMIN_PASSWORD_HASH: string;
   HOUSE_NAME?: string;
@@ -49,4 +50,5 @@ export interface TenantFinancialRow {
   rent_paid_ngwee: number;
   deposit_charged_ngwee: number;
   deposit_paid_ngwee: number;
+  deposit_held_ngwee: number;
 }

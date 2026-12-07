@@ -2,25 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { neon } from '@neondatabase/serverless';
+import { parseEnvFile } from './env.mjs';
 import { splitSqlStatements } from './split-sql.mjs';
-
-function parseEnvFile(filePath) {
-  if (!fs.existsSync(filePath)) return {};
-  const out = {};
-  for (const line of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq === -1) continue;
-    const key = trimmed.slice(0, eq).trim();
-    let val = trimmed.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    out[key] = val;
-  }
-  return out;
-}
 
 function encryptText(plain, base64Key) {
   const key = Buffer.from(base64Key, 'base64');
@@ -56,9 +39,8 @@ function monthDateStr(offsetMonths = 0) {
 
 async function applySchema(sql) {
   const raw = fs.readFileSync(path.resolve('schema.sql'), 'utf8');
-  for (const stmt of splitSqlStatements(raw)) {
-    await sql(stmt);
-  }
+  const statements = splitSqlStatements(raw);
+  await sql.transaction((txn) => statements.map((stmt) => txn(stmt)));
 }
 
 async function main() {
@@ -69,37 +51,34 @@ async function main() {
     process.exit(1);
   }
 
+  const reset = process.argv.includes('--reset');
+  if (reset && (env.NODE_ENV === 'production' || env.ALLOW_DB_RESET === 'false')) {
+    console.error('Refusing to run --reset when NODE_ENV=production or ALLOW_DB_RESET=false.');
+    process.exit(1);
+  }
+
   const sql = neon(env.DATABASE_URL);
-  console.log('Applying schema.sql to Neon...');
+  console.log('Applying schema.sql to Neon inside a single transaction...');
   await applySchema(sql);
   if (schemaOnly) {
     console.log('Schema applied.');
     return;
   }
 
-  const reset = process.argv.includes('--reset');
   if (reset) {
     console.log('Resetting existing demo data...');
-    await sql`TRUNCATE TABLE sms_logs, payments, charges, tenants, rooms RESTART IDENTITY CASCADE`;
-    await sql`TRUNCATE TABLE invoice_number_counters, credit_note_number_counters`;
-    await sql`ALTER SEQUENCE receipt_seq RESTART WITH 1`;
+    await sql.transaction((txn) => [
+      txn`TRUNCATE TABLE sms_logs, zra_filing_reminders, landlord_expenses, payments, charges, tenants, rooms RESTART IDENTITY CASCADE`,
+      txn`TRUNCATE TABLE invoice_number_counters, credit_note_number_counters`,
+      txn`UPDATE admin_auth_state SET failed_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = 1`,
+      txn`ALTER SEQUENCE receipt_seq RESTART WITH 1`,
+    ]);
   }
 
   const existingRooms = await sql`SELECT COUNT(*)::int AS count FROM rooms`;
   if (existingRooms[0].count > 0) {
-    const missingPins = await sql`
-      SELECT id FROM tenants WHERE is_active = TRUE AND deleted_at IS NULL AND pin_hash IS NULL
-    `;
-    if (missingPins.length > 0) {
-      const demoPinHash = hashPin('123456');
-      await sql`
-        UPDATE tenants
-        SET pin_hash = ${demoPinHash}
-        WHERE is_active = TRUE AND deleted_at IS NULL AND pin_hash IS NULL
-      `;
-      console.log(`Set demo PIN "123456" for ${missingPins.length} existing tenant(s).`);
-    }
-    console.log('Database already has rooms. Run `npm run seed -- --reset` to wipe and re-seed demo data.');
+    console.log('Database already has rooms. No existing tenant PINs or records were modified.');
+    console.log('Run `npm run seed -- --reset` on a non-production database to wipe and re-seed demo data.');
     return;
   }
 
@@ -139,8 +118,9 @@ async function main() {
     { room: 'Room 5', name: 'Dalitso Sakala', phone: '+260955100010', paidPrev: 'full', paidCurr: 'none', depositPaid: false, method: 'mtn', ref: 'MTN-261006-G' },
   ];
 
-  console.log('Seeding 10 sample tenants (with encrypted PII & demo PIN 123456), charges, and sample payments...');
-  const demoPinHash = hashPin('123456');
+  const demoPin = env.DEMO_TENANT_PIN || '123456';
+  const phoneKey = env.PHONE_HASH_KEY || env.ENCRYPTION_KEY;
+  console.log(`Seeding 10 sample tenants (with encrypted PII & demo PIN ${demoPin}), charges, and sample payments...`);
   for (const t of demoTenants) {
     const room = roomMap[t.room];
     const [inserted] = await sql`
@@ -149,8 +129,8 @@ async function main() {
         ${room.id},
         ${encryptText(t.name, env.ENCRYPTION_KEY)},
         ${encryptText(t.phone, env.ENCRYPTION_KEY)},
-        ${hashPhone(t.phone, env.ENCRYPTION_KEY)},
-        ${demoPinHash},
+        ${hashPhone(t.phone, phoneKey)},
+        ${hashPin(demoPin)},
         8,
         ${prevMonth.first}::date
       )
@@ -167,6 +147,13 @@ async function main() {
         (${tenantId}::uuid, ${room.id}, 'deposit', ${prevMonth.first}::date, ${prevMonth.first}::date, ${deposit}, 'Security Deposit'),
         (${tenantId}::uuid, ${room.id}, 'rent', ${prevMonth.first}::date, ${prevMonth.due8}::date, ${rent}, 'Monthly Rent'),
         (${tenantId}::uuid, ${room.id}, 'rent', ${currMonth.first}::date, ${currMonth.due8}::date, ${rent}, 'Monthly Rent')
+    `;
+
+    // Track expected security deposit ledger row for every tenant (including unpaid deposits)
+    await sql`
+      INSERT INTO deposits (tenant_id, expected_amount_ngwee)
+      VALUES (${tenantId}::uuid, ${deposit})
+      ON CONFLICT (tenant_id) DO NOTHING
     `;
 
     // Deposit payment if paid

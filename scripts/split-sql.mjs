@@ -2,6 +2,7 @@ export function splitSqlStatements(sql) {
   const statements = [];
   let statement = '';
   let quote = null;
+  let escapeString = false;
   let dollarQuote = null;
   let lineComment = false;
   let blockComment = false;
@@ -45,8 +46,9 @@ export function splitSqlStatements(sql) {
           i++;
         } else {
           quote = null;
+          escapeString = false;
         }
-      } else if (current === '\\' && next) {
+      } else if (escapeString && current === '\\' && next) {
         statement += next;
         i++;
       }
@@ -62,6 +64,12 @@ export function splitSqlStatements(sql) {
       i++;
       blockComment = true;
     } else if (current === "'" || current === '"') {
+      const prev = i > 0 ? sql[i - 1] : '';
+      const beforePrev = i > 1 ? sql[i - 2] : '';
+      escapeString =
+        current === "'" &&
+        (prev === 'E' || prev === 'e') &&
+        !/[A-Za-z0-9_$]/.test(beforePrev);
       quote = current;
       statement += current;
     } else if (current === '$') {
