@@ -45,3 +45,12 @@ This result is not a substitute for a penetration test or database-backed verifi
 - Lenco payment prompts and live SMS/ZRA provider operations remain unconnected or unverified. Keep provider modes disabled/mock until their contracts and credentials are configured.
 - The dashboard could not be visually reviewed in an authenticated session. Only the admin and tenant login pages were checked in-browser.
 - The existing payment-flow review notes that manual payment entry has no idempotency key; check the receipt list before retrying after an uncertain network response.
+
+## Follow-up hardening (2026-12-07)
+
+A subsequent audit and hardening pass addressed several items listed above:
+
+- **Financial reconciliation & DB integrity:** Added the `tenant_rent_obligations` view, partial unique invoice period index (allowing re-issue after `VOIDED_BY_CREDIT_NOTE`), per-tenant advisory locks across invoice/payment/forfeiture allocation, non-double-allocation of rent payments over `invoice_deposit_allocations`, deposit reversal refundable-balance guards, rent-forfeiture cap against both effective-date and current unpaid rent, and draft invoice/credit-note deletion endpoints.
+- **Security & auth:** Closed an empty-digest PBKDF2 `verifyPassword` edge case, added DB-backed admin login lockout (`admin_auth_state`), tenant `session_version` token revocation on PIN reset and anonymization, optional `PHONE_HASH_KEY` HMAC separation, security headers (`CSP`, `X-Frame-Options`, `no-store`), same-origin CSRF checks, SQLSTATE error mapping, and removed automatic `"123456"` PIN backfilling from `scripts/seed.mjs`.
+- **Reliability & idempotency:** Added `Idempotency-Key` support on `POST /api/payments`, atomic `'pending'` SMS log claims, retryable ZRA filing reminders (plus UI panel), fiscalization claim guards & immutability triggers, standard-SQL backslash handling in `split-sql.mjs`, and transactional `schema.sql` migration execution.
+- **Verification:** Added `npm test` (unit, Hono API RBAC/validation, SQL splitter, and full PostgreSQL `schema.sql` tests via `@electric-sql/pglite` with `pgcrypto`) plus `.github/workflows/ci.yml` running against `postgres:16`. Live Neon migrations and external provider credentials remain unexecuted in CI/sandbox environments.

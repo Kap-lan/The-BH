@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
@@ -11,7 +14,7 @@
     "seed": "node scripts/seed.mjs",
     "test": "node scripts/run-tests.mjs",
     "test:sql": "node --test scripts/split-sql.test.mjs",
-    "check:js": "node --check public/app.js public/tenant.js scripts/seed.mjs scripts/setup-secrets.mjs scripts/split-sql.mjs scripts/run-tests.mjs",
+    "check:js": "node --check public/app.js public/tenant.js scripts/env.mjs scripts/seed.mjs scripts/setup-secrets.mjs scripts/split-sql.mjs scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
